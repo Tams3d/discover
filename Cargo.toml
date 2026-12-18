@@ -1,0 +1,10 @@
+﻿[package]
+name = "discover"
+version = "0.1.0"
+edition = "2024"
+authors = ["TAMILSELVAN (Tams3d)"]
+license = "Apache-2.0"
+repository = "https://github.com/Tams3d/discover"
+
+[dependencies]
+gpui-kit = "1.0.0"
