@@ -1,3 +1,6 @@
-﻿fn main() {
-    println!("discover");
+﻿mod app;
+mod components;
+
+fn main() {
+    app::run();
 }
