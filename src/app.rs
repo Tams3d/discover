@@ -16,14 +16,18 @@ pub fn run() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
-                kind: WindowKind::Normal,
+                kind: WindowKind::PopUp,
                 is_movable: false,
                 is_resizable: false,
                 is_minimizable: false,
                 ..Default::default()
             },
             cx,
-            |_, cx| cx.new(|_| Launcher),
+            |window, cx| {
+                let view = cx.new(|cx| Launcher::new(window, cx));
+                cx.activate(true);
+                view
+            },
         )
         .detach_and_log_err(cx);
     });
@@ -40,6 +44,6 @@ fn window_bounds(window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
             );
             Bounds::new(origin, window_size)
         })
-        // Fallback when display info is unavailable so app goes at (0, 0)
+        // Fallback: place window at top-left when display info is unavailable
         .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), window_size))
 }
