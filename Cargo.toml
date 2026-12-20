@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "discover"
 version = "0.1.0"
 edition = "2024"
@@ -7,7 +7,30 @@ license = "Apache-2.0"
 repository = "https://github.com/Tams3d/discover"
 
 [dependencies]
-gpui-kit = "1.0.0"
 global-hotkey = "0.11.0"
+gpui-kit = "1.0.0"
+ignore = "0.4"
 raw-window-handle = "0.6.2"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+walkdir = "3.1.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "search"
+harness = false
