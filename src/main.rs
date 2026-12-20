@@ -1,6 +1,4 @@
-﻿mod app;
-mod ui;
-
 fn main() {
-    app::run();
+    let _log_guard = discover::logging::init();
+    discover::app::run();
 }

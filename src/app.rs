@@ -2,18 +2,18 @@ use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
 };
-use gpui_kit::component::Theme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, Bounds, Entity, Pixels, Result, Size, Task, Window, WindowBounds,
-    WindowKind, WindowOptions, application, assets, init, open_window, point, px, rgb, size,
+    WindowKind, WindowOptions, application, assets, init, open_window, point, px, size,
 };
 use std::{sync::mpsc, time::Duration};
 
+use crate::config::{ROW_HEIGHT, WINDOW_WIDTH};
+
+use crate::error::AppError;
 use crate::ui::launcher::Launcher;
 
-const WINDOW_WIDTH: f32 = 620.0;
-const WINDOW_HEIGHT: f32 = 60.0;
 const POLL_INTERVAL: Duration = Duration::from_millis(30);
 
 pub fn run() {
@@ -31,12 +31,19 @@ fn spawn_hotkey_listener() -> mpsc::Receiver<()> {
     let (tx, rx) = mpsc::channel();
 
     std::thread::spawn(move || {
-        let Ok(manager) = GlobalHotKeyManager::new() else {
-            return;
+        let manager = match GlobalHotKeyManager::new() {
+            Ok(manager) => manager,
+            Err(err) => {
+                let err = AppError::Hotkey(err.to_string());
+                tracing::error!(%err, "failed to initialize the global hotkey manager");
+                return;
+            }
         };
 
         let hotkey = HotKey::new(Some(Modifiers::CONTROL), Code::Space);
-        if manager.register(hotkey).is_err() {
+        if let Err(err) = manager.register(hotkey) {
+            let err = AppError::Hotkey(err.to_string());
+            tracing::error!(%err, "failed to register the Ctrl+Space hotkey");
             return;
         }
 
@@ -44,8 +51,9 @@ fn spawn_hotkey_listener() -> mpsc::Receiver<()> {
             pump_messages();
 
             while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-                if event.state == HotKeyState::Pressed {
-                    let _ = tx.send(());
+                if event.state == HotKeyState::Pressed && tx.send(()).is_err() {
+                    tracing::debug!("launcher closed the hotkey channel");
+                    return;
                 }
             }
 
@@ -78,7 +86,7 @@ fn pump_messages() {
 fn pump_messages() {}
 
 fn open_launcher_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<Launcher>)>> {
-    let window_size = size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT));
+    let window_size = size(px(WINDOW_WIDTH), px(ROW_HEIGHT));
 
     open_window(
         WindowOptions {
@@ -91,37 +99,19 @@ fn open_launcher_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<La
         },
         cx,
         |window, cx| {
-            sync_theme(window, cx);
+            crate::theme::apply(window, cx);
             window
                 .observe_window_appearance(|window, cx| {
-                    sync_theme(window, cx);
+                    crate::theme::apply(window, cx);
                 })
                 .detach();
 
             let view = cx.new(|cx| Launcher::new(window, cx));
-            cx.activate(true);
+            #[cfg(target_os = "windows")]
+            set_window_visibility(window, false);
             view
         },
     )
-}
-
-fn sync_theme(window: &mut Window, cx: &mut App) {
-    Theme::sync_system_appearance(Some(window), cx);
-    let dark = Theme::global(cx).mode.is_dark();
-
-    Theme::update(cx, |theme| {
-        if dark {
-            theme.background = rgb(0x20201f).into();
-            theme.foreground = rgb(0xeceae6).into();
-            theme.muted_foreground = rgb(0x85817a).into();
-            theme.caret = rgb(0xeceae6).into();
-        } else {
-            theme.background = rgb(0xffffff).into();
-            theme.foreground = rgb(0x202633).into();
-            theme.muted_foreground = rgb(0x9099a8).into();
-            theme.caret = rgb(0x202633).into();
-        }
-    });
 }
 
 fn spawn_toggle_listener(
@@ -130,11 +120,17 @@ fn spawn_toggle_listener(
     rx: mpsc::Receiver<()>,
 ) {
     cx.spawn(async move |cx| {
-        let Ok((window_handle, _launcher)) = opening.await else {
-            return;
+        let (window_handle, launcher) = match opening.await {
+            Ok(opened) => opened,
+            Err(err) => {
+                tracing::error!(?err, "failed to open the launcher window");
+                return;
+            }
         };
 
-        let mut visible = true;
+        cx.update(|cx| {
+            set_launcher_visible(cx, window_handle, &launcher, false);
+        });
 
         loop {
             let mut pending_toggle = false;
@@ -144,9 +140,9 @@ fn spawn_toggle_listener(
             }
 
             if pending_toggle {
-                visible = !visible;
                 cx.update(|cx| {
-                    set_launcher_visible(cx, window_handle, visible);
+                    let visible = launcher.update(cx, |launcher, _| launcher.toggle_visible());
+                    set_launcher_visible(cx, window_handle, &launcher, visible);
                 });
             }
 
@@ -156,22 +152,40 @@ fn spawn_toggle_listener(
     .detach();
 }
 
-fn set_launcher_visible(cx: &mut App, window_handle: AnyWindowHandle, visible: bool) {
-    #[cfg(not(target_os = "windows"))]
+fn set_launcher_visible(
+    cx: &mut App,
+    window_handle: AnyWindowHandle,
+    launcher: &Entity<Launcher>,
+    visible: bool,
+) {
+    launcher.update(cx, |launcher, _| launcher.set_visible(visible));
+
     if visible {
         cx.activate(true);
     } else {
+        #[cfg(not(target_os = "windows"))]
         cx.hide();
     }
 
-    let _ = window_handle.update(cx, |_, window, _| {
+    if let Err(err) = window_handle.update(cx, |_, window, cx| {
         #[cfg(target_os = "windows")]
         set_window_visibility(window, visible);
 
         if visible {
             window.activate_window();
+            launcher.update(cx, |launcher, cx| {
+                launcher.focus_input(window, cx);
+            });
         }
-    });
+    }) {
+        tracing::error!(?err, "failed to update the launcher window");
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+pub(crate) fn hide_window(window: &Window) {
+    set_window_visibility(window, false);
 }
 
 #[cfg(target_os = "windows")]
@@ -179,18 +193,25 @@ fn set_window_visibility(window: &Window, visible: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};
 
-    let hwnd = HasWindowHandle::window_handle(window)
-        .ok()
-        .and_then(|handle| match handle.as_raw() {
+    let hwnd = match HasWindowHandle::window_handle(window) {
+        Ok(handle) => match handle.as_raw() {
             RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as _),
             _ => None,
-        });
-
-    if let Some(hwnd) = hwnd {
-        // SAFETY: hwnd comes from the live GPUI window
-        unsafe {
-            ShowWindowAsync(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        },
+        Err(err) => {
+            tracing::error!(?err, "failed to get the window handle");
+            None
         }
+    };
+
+    let Some(hwnd) = hwnd else {
+        tracing::error!(err = %AppError::WindowHandle, "cannot change window visibility");
+        return;
+    };
+
+    // SAFETY: hwnd comes from the live GPUI window
+    unsafe {
+        ShowWindowAsync(hwnd, if visible { SW_SHOW } else { SW_HIDE });
     }
 }
 
