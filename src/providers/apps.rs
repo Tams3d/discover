@@ -109,10 +109,16 @@ fn scan_apps() -> Vec<AppEntry> {
 
     let mut apps = Vec::new();
     for root in roots {
-        let walker = walkdir::WalkDir::new(root)
+        let walker = ignore::WalkBuilder::new(root)
             .follow_links(false)
-            .max_depth(5)
-            .into_iter();
+            .max_depth(Some(5))
+            // A plain directory scan: no ignore files, no hidden filtering.
+            .hidden(false)
+            .ignore(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .build();
         for entry in walker {
             let entry = match entry {
                 Ok(entry) => entry,
