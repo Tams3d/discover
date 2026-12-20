@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use std::{sync::mpsc, time::Duration};
 
-use crate::components::launcher::Launcher;
+use crate::ui::launcher::Launcher;
 
 const WINDOW_WIDTH: f32 = 620.0;
 const WINDOW_HEIGHT: f32 = 60.0;
