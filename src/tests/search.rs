@@ -24,33 +24,6 @@ fn search_matches_names_case_insensitively_and_prioritizes() {
     assert_eq!(names, ["Steam.exe", "steam_api64.dll"]);
 }
 
-#[test]
-fn dot_directories_and_node_modules_are_pruned() {
-    assert!(is_ignored_dir_name(".git"));
-    assert!(is_ignored_dir_name("Node_Modules"));
-    assert!(!is_ignored_dir_name("src"));
-    assert!(path_has_ignored_dir(
-        "C:\\repo\\node_modules\\pkg\\index.js"
-    ));
-    assert!(path_has_ignored_dir(
-        "C:\\Users\\me\\.cargo\\bin\\cargo.exe"
-    ));
-    assert!(!path_has_ignored_dir("C:\\repo\\src\\main.rs"));
-    // A dot *file* is not a directory and stays indexed.
-    assert!(!path_has_ignored_dir("C:\\repo\\.env"));
-}
-
-#[test]
-fn registry_hives_are_ignored() {
-    assert!(is_registry_hive("C:\\Users\\me\\NTUSER.DAT", "NTUSER.DAT"));
-    assert!(is_registry_hive(
-        "C:\\Windows\\System32\\config\\SOFTWARE",
-        "SOFTWARE"
-    ));
-    assert!(!is_registry_hive("C:\\tools\\software.exe", "software.exe"));
-    assert!(!is_registry_hive("D:\\notes\\system.txt", "system.txt"));
-}
-
 #[cfg(windows)]
 #[test]
 fn gitignore_rules_ignore_matching_paths() {

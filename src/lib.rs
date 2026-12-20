@@ -5,6 +5,7 @@ pub mod config;
 pub mod error;
 pub mod logging;
 pub mod providers;
+pub mod rules;
 pub mod search;
 pub mod theme;
 pub mod ui;

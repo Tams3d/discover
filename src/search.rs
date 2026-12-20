@@ -10,14 +10,17 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 
 use crate::error::CoreError;
+use crate::rules::{Attributes, Decision, Rules, RulesConfig};
 
 const BATCH_SIZE: usize = 5_000;
-const CACHE_FILE_NAME: &str = "index-cache-v3.bin";
-const CACHE_MAGIC: &[u8; 8] = b"DSCVCH3\0";
+const CACHE_FILE_NAME: &str = "index-cache-v4.bin";
+const CACHE_MAGIC: &[u8; 8] = b"DSCVCH4\0";
 
 /// Bit flags from the Windows file attribute set.
 #[cfg(windows)]
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
@@ -51,8 +54,16 @@ pub fn spawn_index(tx: mpsc::Sender<IndexMessage>) {
 }
 
 fn run_index(tx: mpsc::Sender<IndexMessage>) {
+    let rules = match Rules::new(RulesConfig::default()) {
+        Ok(rules) => rules,
+        Err(err) => {
+            tracing::error!(%err, "invalid exclusion rules; indexing without exclusions");
+            Rules::empty()
+        }
+    };
+    let rules_hash = rules.settings_hash();
     let prefixes = priority_prefixes();
-    let cached = match load_cache() {
+    let cached = match load_cache(rules_hash) {
         Ok(cached) => cached,
         Err(err) => {
             tracing::warn!(%err, "index cache unavailable; starting from a full scan");
@@ -71,13 +82,13 @@ fn run_index(tx: mpsc::Sender<IndexMessage>) {
         }
     }
 
-    let Some(fresh) = collect_fresh_index(&tx, had_cache, &prefixes) else {
+    let Some(fresh) = collect_fresh_index(&tx, had_cache, &prefixes, &rules) else {
         return;
     };
     if fresh.is_empty() && had_cache {
         return;
     }
-    if let Err(err) = save_cache(&fresh) {
+    if let Err(err) = save_cache(&fresh, rules_hash) {
         tracing::warn!(%err, "failed to save the index cache");
     }
     let (priority, regular) = split_priority_entries(fresh, &prefixes);
@@ -93,6 +104,7 @@ fn collect_fresh_index(
     tx_out: &mpsc::Sender<IndexMessage>,
     had_cache: bool,
     prefixes: &[String],
+    rules: &Rules,
 ) -> Option<Vec<FileEntry>> {
     let mut roots = discover_roots();
     if roots.is_empty() {
@@ -111,14 +123,16 @@ fn collect_fresh_index(
     )));
 
     let prefixes = prefixes.to_vec();
+    let rules = rules.clone();
     let handles = (0..worker_count)
         .map(|_| {
             let roots = std::sync::Arc::clone(&roots);
             let tx = tx.clone();
             let prefixes = prefixes.clone();
+            let rules = rules.clone();
             thread::spawn(move || {
                 while let Some(root) = next_root(&roots) {
-                    index_root(root, &tx, &prefixes);
+                    index_root(root, &tx, &prefixes, &rules);
                 }
             })
         })
@@ -181,7 +195,7 @@ fn cache_path() -> Option<PathBuf> {
     Some(base.join("discover").join(CACHE_FILE_NAME))
 }
 
-fn load_cache() -> Result<Vec<FileEntry>, CoreError> {
+fn load_cache(rules_hash: u64) -> Result<Vec<FileEntry>, CoreError> {
     let Some(path) = cache_path() else {
         return Ok(Vec::new());
     };
@@ -190,11 +204,16 @@ fn load_cache() -> Result<Vec<FileEntry>, CoreError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err.into()),
     };
-    if bytes.len() < CACHE_MAGIC.len() + 4 || &bytes[..CACHE_MAGIC.len()] != CACHE_MAGIC {
+    if bytes.len() < CACHE_MAGIC.len() + 12 || &bytes[..CACHE_MAGIC.len()] != CACHE_MAGIC {
         return Err(CoreError::InvalidCache("bad magic"));
     }
 
     let mut offset = CACHE_MAGIC.len();
+    let stored_hash =
+        read_u64(&bytes, &mut offset).ok_or(CoreError::InvalidCache("missing rules hash"))?;
+    if stored_hash != rules_hash {
+        return Err(CoreError::InvalidCache("exclusion rules changed"));
+    }
     let count = read_u32(&bytes, &mut offset)
         .ok_or(CoreError::InvalidCache("missing entry count"))? as usize;
     // Never trust the stored count for allocation: cap it by what the file can hold.
@@ -217,9 +236,6 @@ fn load_cache() -> Result<Vec<FileEntry>, CoreError> {
             continue;
         };
         let name = name.to_string_lossy().into_owned();
-        if path_has_ignored_dir(&path) || is_registry_hive(&path, &name) {
-            continue;
-        }
         let name_lower = name.to_lowercase();
         entries.push(FileEntry {
             name,
@@ -230,7 +246,7 @@ fn load_cache() -> Result<Vec<FileEntry>, CoreError> {
     Ok(entries)
 }
 
-fn save_cache(entries: &[FileEntry]) -> Result<(), CoreError> {
+fn save_cache(entries: &[FileEntry], rules_hash: u64) -> Result<(), CoreError> {
     let Some(path) = cache_path() else {
         return Ok(());
     };
@@ -239,8 +255,9 @@ fn save_cache(entries: &[FileEntry]) -> Result<(), CoreError> {
     };
     std::fs::create_dir_all(parent)?;
 
-    let mut out = Vec::with_capacity(entries.len().saturating_mul(72) + 12);
+    let mut out = Vec::with_capacity(entries.len().saturating_mul(72) + 20);
     out.extend_from_slice(CACHE_MAGIC);
+    out.extend_from_slice(&rules_hash.to_le_bytes());
     out.extend_from_slice(&(entries.len().min(u32::MAX as usize) as u32).to_le_bytes());
     for entry in entries.iter().take(u32::MAX as usize) {
         let bytes = entry.path.as_bytes();
@@ -259,6 +276,15 @@ fn read_u32(bytes: &[u8], offset: &mut usize) -> Option<u32> {
     let chunk = bytes.get(*offset..end)?;
     *offset = end;
     Some(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+}
+
+fn read_u64(bytes: &[u8], offset: &mut usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let chunk = bytes.get(*offset..end)?;
+    *offset = end;
+    Some(u64::from_le_bytes([
+        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+    ]))
 }
 
 #[derive(Clone)]
@@ -337,13 +363,18 @@ fn push_root(
     });
 }
 
-fn index_root(root: ScanRoot, tx: &mpsc::Sender<IndexBatch>, priority_prefixes: &[String]) {
+fn index_root(
+    root: ScanRoot,
+    tx: &mpsc::Sender<IndexBatch>,
+    priority_prefixes: &[String],
+    rules: &Rules,
+) {
     #[cfg(not(windows))]
     let _ = priority_prefixes;
     match root.kind {
         #[cfg(windows)]
         RootKind::NtfsVolume(letter) => {
-            match index_volume_mft(letter, priority_prefixes, tx) {
+            match index_volume_mft(letter, priority_prefixes, tx, rules) {
                 Ok(()) => return,
                 Err(err) => {
                     tracing::warn!(
@@ -353,9 +384,11 @@ fn index_root(root: ScanRoot, tx: &mpsc::Sender<IndexBatch>, priority_prefixes: 
                     );
                 }
             }
-            index_directory(&root.path, root.priority, tx);
+            index_directory(&root.path, root.priority, tx, priority_prefixes, rules);
         }
-        RootKind::Directory => index_directory(&root.path, root.priority, tx),
+        RootKind::Directory => {
+            index_directory(&root.path, root.priority, tx, priority_prefixes, rules)
+        }
     }
 }
 
@@ -404,62 +437,52 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
             .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
-/// Directory names that are never indexed, at any depth.
-fn is_ignored_dir_name(name: &str) -> bool {
-    name.starts_with('.') || name.eq_ignore_ascii_case("node_modules")
-}
+fn index_directory(
+    path: &Path,
+    root_priority: bool,
+    tx: &mpsc::Sender<IndexBatch>,
+    priority_prefixes: &[String],
+    rules: &Rules,
+) {
+    let kept_rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::<FileEntry>::new()));
+    let filter_rows = std::sync::Arc::clone(&kept_rows);
+    let filter_rules = rules.clone();
+    let filter_prefixes = priority_prefixes.to_vec();
 
-/// True when any parent component of `path` is an ignored directory.
-fn path_has_ignored_dir(path: &str) -> bool {
-    let mut parts = path.split('\\').peekable();
-    while let Some(part) = parts.next() {
-        // The last component is the entry itself, not a parent directory.
-        if parts.peek().is_none() {
-            break;
-        }
-        if !part.is_empty() && is_ignored_dir_name(part) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Windows registry hives are noise in a file launcher.
-fn is_registry_hive(path: &str, name: &str) -> bool {
-    const PROFILE_HIVES: &[&str] = &["ntuser.dat", "usrclass.dat"];
-    const SYSTEM_HIVES: &[&str] = &["bcd", "default", "sam", "security", "software", "system"];
-
-    PROFILE_HIVES
-        .iter()
-        .any(|hive| name.eq_ignore_ascii_case(hive))
-        || (contains_ignore_ascii_case(path, "\\system32\\config\\")
-            && SYSTEM_HIVES
-                .iter()
-                .any(|hive| name.eq_ignore_ascii_case(hive)))
-}
-
-fn index_directory(path: &Path, priority: bool, tx: &mpsc::Sender<IndexBatch>) {
     let walker = ignore::WalkBuilder::new(path)
         .follow_links(false)
-        // Hidden handling is done below so that hidden *files* stay indexed
-        // while hidden directories are pruned.
         .hidden(false)
         .require_git(false)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             if entry.depth() == 0 {
                 return true;
             }
-            let Some(kind) = entry.file_type() else {
-                return true;
-            };
-            if !kind.is_dir() {
-                return true;
+            let path = entry.path().to_string_lossy().into_owned();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            let attributes = entry_attributes(entry);
+            let priority = root_priority || is_priority_path(&path, &filter_prefixes);
+            match filter_rules.decide(&path, &name, is_dir, attributes, priority) {
+                Decision::Keep => true,
+                Decision::Prune => {
+                    // Keep the directory row itself, skip everything below it.
+                    filter_rows
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(FileEntry {
+                            name_lower: name.to_lowercase(),
+                            name,
+                            path,
+                        });
+                    false
+                }
+                Decision::Drop => false,
             }
-            let name = entry.file_name().to_string_lossy();
-            !is_ignored_dir_name(&name) && !has_hidden_attribute(entry)
         })
         .build();
-    let mut batch = Vec::with_capacity(BATCH_SIZE);
+
+    let mut priority_batch = Vec::with_capacity(BATCH_SIZE);
+    let mut regular_batch = Vec::with_capacity(BATCH_SIZE);
 
     for item in walker {
         let item = match item {
@@ -476,9 +499,12 @@ fn index_directory(path: &Path, priority: bool, tx: &mpsc::Sender<IndexBatch>) {
             continue;
         };
         let path = item.path().to_string_lossy().into_owned();
-        if is_registry_hive(&path, &name) {
-            continue;
-        }
+        let priority = root_priority || is_priority_path(&path, priority_prefixes);
+        let batch = if priority {
+            &mut priority_batch
+        } else {
+            &mut regular_batch
+        };
         batch.push(FileEntry {
             name_lower: name.to_lowercase(),
             name: name.into_owned(),
@@ -486,7 +512,7 @@ fn index_directory(path: &Path, priority: bool, tx: &mpsc::Sender<IndexBatch>) {
         });
 
         if batch.len() >= BATCH_SIZE {
-            let out = std::mem::replace(&mut batch, Vec::with_capacity(BATCH_SIZE));
+            let out = std::mem::replace(batch, Vec::with_capacity(BATCH_SIZE));
             if let Err(err) = send_batch(tx, priority, out) {
                 tracing::debug!(%err, "index consumer closed; stopping scan");
                 return;
@@ -494,24 +520,57 @@ fn index_directory(path: &Path, priority: bool, tx: &mpsc::Sender<IndexBatch>) {
         }
     }
 
-    if !batch.is_empty()
-        && let Err(err) = send_batch(tx, priority, batch)
-    {
-        tracing::debug!(%err, "index consumer closed");
+    let kept_rows = kept_rows
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for row in kept_rows.iter() {
+        let priority = root_priority || is_priority_path(&row.path, priority_prefixes);
+        let batch = if priority {
+            &mut priority_batch
+        } else {
+            &mut regular_batch
+        };
+        batch.push(row.clone());
+        if batch.len() >= BATCH_SIZE {
+            let out = std::mem::replace(batch, Vec::with_capacity(BATCH_SIZE));
+            if let Err(err) = send_batch(tx, priority, out) {
+                tracing::debug!(%err, "index consumer closed; stopping scan");
+                return;
+            }
+        }
+    }
+    drop(kept_rows);
+
+    for (priority, batch) in [(true, priority_batch), (false, regular_batch)] {
+        if !batch.is_empty()
+            && let Err(err) = send_batch(tx, priority, batch)
+        {
+            tracing::debug!(%err, "index consumer closed");
+        }
     }
 }
 
 #[cfg(windows)]
-fn has_hidden_attribute(entry: &ignore::DirEntry) -> bool {
+fn entry_attributes(entry: &ignore::DirEntry) -> Attributes {
     use std::os::windows::fs::MetadataExt;
-    std::fs::metadata(entry.path())
-        .map(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
-        .unwrap_or(false)
+    match entry.metadata() {
+        Ok(meta) => {
+            let attributes = meta.file_attributes();
+            Attributes {
+                hidden: attributes & FILE_ATTRIBUTE_HIDDEN != 0,
+                system: attributes & FILE_ATTRIBUTE_SYSTEM != 0,
+            }
+        }
+        Err(err) => {
+            tracing::debug!(%err, path = %entry.path().display(), "failed to read entry attributes");
+            Attributes::default()
+        }
+    }
 }
 
 #[cfg(not(windows))]
-fn has_hidden_attribute(_entry: &ignore::DirEntry) -> bool {
-    false
+fn entry_attributes(_entry: &ignore::DirEntry) -> Attributes {
+    Attributes::default()
 }
 
 #[cfg(test)]
@@ -763,22 +822,18 @@ struct MftNode {
     name: String,
     is_dir: bool,
     hidden: bool,
-}
-
-#[cfg(windows)]
-impl MftNode {
-    /// Directories that should never appear in the index, nor anything below them.
-    fn prunes_subtree(&self) -> bool {
-        self.is_dir && (self.hidden || is_ignored_dir_name(&self.name))
-    }
+    system: bool,
 }
 
 /// Outcome of resolving an MFT record to a path.
 #[cfg(windows)]
 #[derive(Clone)]
 enum ResolvedPath {
+    /// The entry is included.
     Path(String),
-    /// The record or one of its ancestors is an ignored directory.
+    /// The directory row is included, but nothing below it.
+    PrunedRow(String),
+    /// The entry or one of its ancestors is excluded.
     Pruned,
     /// The record (or a parent) is missing from the enumeration.
     Missing,
@@ -789,6 +844,7 @@ fn index_volume_mft(
     letter: char,
     priority_prefixes: &[String],
     tx: &mpsc::Sender<IndexBatch>,
+    rules: &Rules,
 ) -> Result<(), CoreError> {
     use std::collections::HashSet;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -910,6 +966,7 @@ fn index_volume_mft(
                             name,
                             is_dir: record.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
                             hidden: record.FileAttributes & FILE_ATTRIBUTE_HIDDEN != 0,
+                            system: record.FileAttributes & FILE_ATTRIBUTE_SYSTEM != 0,
                         },
                     );
                 }
@@ -960,6 +1017,7 @@ fn index_volume_mft(
                             name,
                             is_dir: rec.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
                             hidden: rec.file_attributes & FILE_ATTRIBUTE_HIDDEN != 0,
+                            system: rec.file_attributes & FILE_ATTRIBUTE_SYSTEM != 0,
                         },
                     );
                 }
@@ -982,12 +1040,13 @@ fn index_volume_mft(
         name: format!("{letter}:"),
         is_dir: true,
         hidden: false,
+        system: false,
     });
 
     let mut cache: HashMap<FileId, ResolvedPath> = HashMap::with_capacity(nodes.len());
     cache.insert(root_id, ResolvedPath::Path(format!("{letter}:\\")));
     let mut visiting: HashSet<FileId> = HashSet::new();
-    let rules = collect_gitignore_rules(&nodes, &mut cache, letter);
+    let gitignore = collect_gitignore_rules(&nodes, &mut cache, letter, rules, priority_prefixes);
     let mut priority_batch = Vec::with_capacity(BATCH_SIZE);
     let mut regular_batch = Vec::with_capacity(BATCH_SIZE);
 
@@ -998,16 +1057,20 @@ fn index_volume_mft(
             continue;
         }
         let is_dir = nodes.get(&id).is_some_and(|node| node.is_dir);
-        let ResolvedPath::Path(full_path) =
-            resolve_path(id, &nodes, &mut cache, &mut visiting, letter)
-        else {
-            continue;
+        let full_path = match resolve_path(
+            id,
+            &nodes,
+            &mut cache,
+            &mut visiting,
+            letter,
+            rules,
+            priority_prefixes,
+        ) {
+            ResolvedPath::Path(path) | ResolvedPath::PrunedRow(path) => path,
+            ResolvedPath::Pruned | ResolvedPath::Missing => continue,
         };
         let Some(node) = nodes.get(&id) else { continue };
-        if !is_dir && is_registry_hive(&full_path, &node.name) {
-            continue;
-        }
-        if rules.is_ignored(&full_path, is_dir) {
+        if gitignore.is_ignored(&full_path, is_dir) {
             continue;
         }
         let is_priority = is_priority_path(&full_path, priority_prefixes);
@@ -1050,6 +1113,8 @@ fn resolve_path(
     cache: &mut HashMap<FileId, ResolvedPath>,
     visiting: &mut std::collections::HashSet<FileId>,
     letter: char,
+    rules: &Rules,
+    priority_prefixes: &[String],
 ) -> ResolvedPath {
     if let Some(cached) = cache.get(&id) {
         return cached.clone();
@@ -1065,25 +1130,43 @@ fn resolve_path(
         if id.0 == 0 && id.1 == 5 {
             return ResolvedPath::Path(format!("{letter}:\\"));
         }
-        if node.prunes_subtree() {
-            return ResolvedPath::Pruned;
-        }
         let parent = node.parent;
-        if parent == id {
-            return ResolvedPath::Path(format!("{letter}:\\{}", node.name));
-        }
-        match resolve_path(parent, nodes, cache, visiting, letter) {
-            ResolvedPath::Path(parent_path) => {
-                let separator = if parent_path.ends_with('\\') {
-                    ""
-                } else {
-                    "\\"
-                };
-                ResolvedPath::Path(format!("{parent_path}{separator}{}", node.name))
+        let parent_path = if parent == id {
+            format!("{letter}:\\")
+        } else {
+            match resolve_path(
+                parent,
+                nodes,
+                cache,
+                visiting,
+                letter,
+                rules,
+                priority_prefixes,
+            ) {
+                ResolvedPath::Path(path) => path,
+                // The parent kept only its row: nothing below it is indexed.
+                ResolvedPath::PrunedRow(_) | ResolvedPath::Pruned => {
+                    return ResolvedPath::Pruned;
+                }
+                // Orphaned record: keep it reachable from the volume root.
+                ResolvedPath::Missing => format!("{letter}:\\"),
             }
-            ResolvedPath::Pruned => ResolvedPath::Pruned,
-            // Orphaned record: keep it reachable from the volume root.
-            ResolvedPath::Missing => ResolvedPath::Path(format!("{letter}:\\{}", node.name)),
+        };
+        let separator = if parent_path.ends_with('\\') {
+            ""
+        } else {
+            "\\"
+        };
+        let full_path = format!("{parent_path}{separator}{}", node.name);
+        let priority = is_priority_path(&full_path, priority_prefixes);
+        let attributes = Attributes {
+            hidden: node.hidden,
+            system: node.system,
+        };
+        match rules.decide(&full_path, &node.name, node.is_dir, attributes, priority) {
+            Decision::Keep => ResolvedPath::Path(full_path),
+            Decision::Prune if node.is_dir => ResolvedPath::PrunedRow(full_path),
+            Decision::Prune | Decision::Drop => ResolvedPath::Pruned,
         }
     })();
 
@@ -1130,6 +1213,8 @@ fn collect_gitignore_rules(
     nodes: &HashMap<FileId, MftNode>,
     cache: &mut HashMap<FileId, ResolvedPath>,
     letter: char,
+    rules: &Rules,
+    priority_prefixes: &[String],
 ) -> GitignoreRules {
     let mut matchers = HashMap::new();
     let mut visiting = std::collections::HashSet::new();
@@ -1137,8 +1222,15 @@ fn collect_gitignore_rules(
         if !node.name.eq_ignore_ascii_case(".gitignore") {
             continue;
         }
-        let ResolvedPath::Path(path) = resolve_path(*id, nodes, cache, &mut visiting, letter)
-        else {
+        let ResolvedPath::Path(path) = resolve_path(
+            *id,
+            nodes,
+            cache,
+            &mut visiting,
+            letter,
+            rules,
+            priority_prefixes,
+        ) else {
             continue;
         };
         let Some((directory, _)) = path.rsplit_once('\\') else {
