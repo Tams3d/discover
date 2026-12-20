@@ -1,6 +1,7 @@
-﻿use gpui_kit::component::input::{Input, InputState};
+﻿use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, Focusable, IntoElement, Render, Window, div, px, rgb};
+use gpui_kit::{App, Context, Entity, Focusable, IntoElement, Render, Window, div, px};
 
 /// Search bar view for the launcher window
 pub struct Launcher {
@@ -32,13 +33,15 @@ fn focus_input(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
 }
 
 impl Render for Launcher {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+
         div()
             .size_full()
             .flex()
             .items_center()
             .px(px(20.))
-            .bg(rgb(0xffffff))
+            .bg(theme.background)
             .child(
                 Input::new(&self.input)
                     .appearance(false)
@@ -48,7 +51,7 @@ impl Render for Launcher {
                     .py(px(0.))
                     .text_size(px(20.))
                     .line_height(px(28.))
-                    .text_color(rgb(0x0a0a0a)),
+                    .text_color(theme.foreground),
             )
     }
 }

@@ -2,10 +2,11 @@ use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
 };
+use gpui_kit::component::Theme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, Bounds, Entity, Pixels, Result, Size, Task, Window, WindowBounds,
-    WindowKind, WindowOptions, application, assets, init, open_window, point, px, size,
+    WindowKind, WindowOptions, application, assets, init, open_window, point, px, rgb, size,
 };
 use std::{sync::mpsc, time::Duration};
 
@@ -90,11 +91,37 @@ fn open_launcher_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<La
         },
         cx,
         |window, cx| {
+            sync_theme(window, cx);
+            window
+                .observe_window_appearance(|window, cx| {
+                    sync_theme(window, cx);
+                })
+                .detach();
+
             let view = cx.new(|cx| Launcher::new(window, cx));
             cx.activate(true);
             view
         },
     )
+}
+
+fn sync_theme(window: &mut Window, cx: &mut App) {
+    Theme::sync_system_appearance(Some(window), cx);
+    let dark = Theme::global(cx).mode.is_dark();
+
+    Theme::update(cx, |theme| {
+        if dark {
+            theme.background = rgb(0x20201f).into();
+            theme.foreground = rgb(0xeceae6).into();
+            theme.muted_foreground = rgb(0x85817a).into();
+            theme.caret = rgb(0xeceae6).into();
+        } else {
+            theme.background = rgb(0xffffff).into();
+            theme.foreground = rgb(0x202633).into();
+            theme.muted_foreground = rgb(0x9099a8).into();
+            theme.caret = rgb(0x202633).into();
+        }
+    });
 }
 
 fn spawn_toggle_listener(
