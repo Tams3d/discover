@@ -621,6 +621,7 @@ pub struct Index {
     generation: AtomicU64,
     indexing: AtomicBool,
     notify: (async_channel::Sender<()>, async_channel::Receiver<()>),
+    rescan: (async_channel::Sender<()>, async_channel::Receiver<()>),
 }
 
 impl Default for Index {
@@ -633,13 +634,31 @@ impl Index {
     /// Creates an empty index
     pub fn new() -> Self {
         let (notify, updates) = async_channel::bounded(1);
+        let (rescan, rescans) = async_channel::bounded(1);
         Self {
             current: ArcSwap::from_pointee(Snapshot::default()),
             ids: RowIds::new(),
             generation: AtomicU64::new(0),
             indexing: AtomicBool::new(true),
             notify: (notify, updates),
+            rescan: (rescan, rescans),
         }
+    }
+
+    /// Asks the indexer to rebuild the index
+    pub fn request_rescan(&self) {
+        match self.rescan.0.try_send(()) {
+            Ok(()) => {}
+            // A pending request already covers this one
+            Err(async_channel::TrySendError::Full(())) => {}
+            Err(async_channel::TrySendError::Closed(())) => {
+                tracing::debug!("indexer is not running");
+            }
+        }
+    }
+
+    fn rescan(&self) -> &async_channel::Receiver<()> {
+        &self.rescan.1
     }
 
     /// True while the initial scan is still running
@@ -771,24 +790,37 @@ fn run_indexer(index: Arc<Index>, config: Arc<Config>) {
             JournalState::default()
         }
     };
-    let had_cache = !index.load_full().is_empty();
+    // With a cache the fresh scan builds aside and swaps in when complete;
+    // without one it streams into the live index so results appear early
+    if index.load_full().is_empty() {
+        scan(&index, &rules);
+    } else {
+        rebuild(&index, &rules);
+    }
 
+    if let Err(err) = cache::save(&index.load_full(), rules_hash, journal) {
+        tracing::warn!(%err, "failed to save the index cache");
+    }
+    index.set_indexing(false);
+    spawn_cache_writer(Arc::clone(&index), rules_hash, journal);
+
+    // Later rebuilds are requested by the tray or a config change
+    while index.rescan().recv_blocking().is_ok() {
+        index.set_indexing(true);
+        rebuild(&index, &rules);
+        index.set_indexing(false);
+    }
+}
+
+/// Scans every root into `index`
+fn scan(index: &Arc<Index>, rules: &Rules) {
     let prefixes = roots::priority_prefixes();
     let mut scan_roots = roots::discover_roots();
     if scan_roots.is_empty() {
         tracing::warn!("no volumes or directories to index");
-        index.set_indexing(false);
         return;
     }
     scan_roots.sort_by_key(|root| u8::from(!root.priority));
-
-    // With a cache the fresh scan builds aside and swaps in when complete;
-    // without one it streams into the live index so results appear early
-    let target = if had_cache {
-        Arc::new(Index::new())
-    } else {
-        Arc::clone(&index)
-    };
 
     let queue = Arc::new(Mutex::new(VecDeque::from(scan_roots)));
     let worker_count = std::thread::available_parallelism()
@@ -800,10 +832,10 @@ fn run_indexer(index: Arc<Index>, config: Arc<Config>) {
             let queue = Arc::clone(&queue);
             let rules = rules.clone();
             let prefixes = prefixes.clone();
-            let target = Arc::clone(&target);
+            let index = Arc::clone(index);
             std::thread::spawn(move || {
                 while let Some(root) = next_root(&queue) {
-                    scan_root(root, &rules, &prefixes, &target);
+                    scan_root(root, &rules, &prefixes, &index);
                 }
             })
         })
@@ -814,22 +846,21 @@ fn run_indexer(index: Arc<Index>, config: Arc<Config>) {
             tracing::error!("an index worker panicked");
         }
     }
+}
 
-    if had_cache {
-        let fresh = Snapshot::clone(&target.load_full());
-        if !fresh.is_empty() {
-            if let Some(max) = fresh.max_key() {
-                index.ids().ensure_after(max);
-            }
-            index.replace(fresh);
-        }
-    }
+/// Scans into a side index and swaps it in when complete
+fn rebuild(index: &Arc<Index>, rules: &Rules) {
+    let target = Arc::new(Index::new());
+    scan(&target, rules);
 
-    if let Err(err) = cache::save(&index.load_full(), rules_hash, journal) {
-        tracing::warn!(%err, "failed to save the index cache");
+    let fresh = Snapshot::clone(&target.load_full());
+    if fresh.is_empty() {
+        return;
     }
-    index.set_indexing(false);
-    spawn_cache_writer(Arc::clone(&index), rules_hash, journal);
+    if let Some(max) = fresh.max_key() {
+        index.ids().ensure_after(max);
+    }
+    index.replace(fresh);
 }
 
 /// Persists the index every ten minutes when it changed

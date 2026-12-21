@@ -185,6 +185,11 @@ impl Launcher {
         frecency.save();
     }
 
+    /// Asks the indexer to rebuild the index
+    pub(crate) fn request_rescan(&self) {
+        self.index.request_rescan();
+    }
+
     /// Drops the in-memory launch history after the store was deleted
     pub(crate) fn clear_frecency(&mut self, cx: &mut Context<Self>) {
         self.frecency = Arc::new(FrecencyStore::default());

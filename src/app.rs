@@ -25,6 +25,7 @@ enum LauncherSignal {
     OpenConfig,
     OpenData,
     ViewLogs,
+    RebuildIndex,
     ClearCache,
     ClearFrecency,
     ClearLogs,
@@ -81,6 +82,7 @@ pub fn run() {
                 crate::tray::TrayCommand::OpenConfig => LauncherSignal::OpenConfig,
                 crate::tray::TrayCommand::OpenData => LauncherSignal::OpenData,
                 crate::tray::TrayCommand::ViewLogs => LauncherSignal::ViewLogs,
+                crate::tray::TrayCommand::RebuildIndex => LauncherSignal::RebuildIndex,
                 crate::tray::TrayCommand::ClearCache => LauncherSignal::ClearCache,
                 crate::tray::TrayCommand::ClearFrecency => LauncherSignal::ClearFrecency,
                 crate::tray::TrayCommand::ClearLogs => LauncherSignal::ClearLogs,
@@ -264,6 +266,11 @@ fn spawn_toggle_listener(
                 },
                 LauncherSignal::OpenData => open_folder(&data_directory()),
                 LauncherSignal::ViewLogs => open_folder(&crate::logging::log_directory()),
+                LauncherSignal::RebuildIndex => {
+                    cx.update(|cx| {
+                        launcher.update(cx, |launcher, _| launcher.request_rescan());
+                    });
+                }
                 LauncherSignal::ClearCache => match crate::cache::clear() {
                     Ok(()) => tracing::info!("index cache cleared"),
                     Err(err) => tracing::error!(%err, "failed to clear the index cache"),

@@ -11,6 +11,7 @@ pub enum TrayCommand {
     OpenConfig,
     OpenData,
     ViewLogs,
+    RebuildIndex,
     ClearCache,
     ClearFrecency,
     ClearLogs,
@@ -46,6 +47,7 @@ mod imp {
             ("Open config file", TrayCommand::OpenConfig),
             ("Open data folder", TrayCommand::OpenData),
             ("View logs", TrayCommand::ViewLogs),
+            ("Rebuild index", TrayCommand::RebuildIndex),
         ];
         if cfg!(debug_assertions) {
             items.push(("Clear index cache", TrayCommand::ClearCache));
