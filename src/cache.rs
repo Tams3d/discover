@@ -47,7 +47,9 @@ pub fn save(snapshot: &Snapshot, rules_hash: u64, journal: JournalState) -> Resu
     let Some(path) = cache_path() else {
         return Ok(());
     };
-    save_to(&path, snapshot, rules_hash, journal)
+    // Deltas are folded in so the cache always holds a compact base
+    let compacted = snapshot.compacted();
+    save_to(&path, &compacted, rules_hash, journal)
 }
 
 fn load_from(path: &Path, rules_hash: u64) -> Result<Option<(Snapshot, JournalState)>, CoreError> {

@@ -10,7 +10,7 @@ pub mod walk;
 #[cfg(windows)]
 pub mod mft_win;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -107,11 +107,17 @@ impl RowFlags {
 }
 
 /// One immutable batch of rows. Keys are strictly increasing
+///
+/// A segment with epoch zero is a base segment. Deltas carry a higher epoch
+/// and may repeat keys from the base: the newest row wins, and a dead row
+/// tombstones the key
 #[derive(Debug)]
 pub struct Segment {
+    epoch: u64,
     keys: Vec<RowId>,
     parents: Vec<RowId>,
     flags: Vec<RowFlags>,
+    dead: Vec<bool>,
     names: Vec<u8>,
     name_offsets: Vec<u32>,
     names_lower: Vec<u8>,
@@ -152,10 +158,21 @@ impl Segment {
             + self.keys.capacity() * std::mem::size_of::<RowId>()
             + self.parents.capacity() * std::mem::size_of::<RowId>()
             + self.flags.capacity() * std::mem::size_of::<RowFlags>()
+            + self.dead.capacity() / 8
             + self.names.capacity()
             + self.name_offsets.capacity() * std::mem::size_of::<u32>()
             + self.names_lower.capacity()
             + self.lower_offsets.capacity() * std::mem::size_of::<u32>()
+    }
+
+    /// Publication order; zero for base segments
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Iterates every row in local order
+    pub fn rows(&self) -> impl Iterator<Item = RowRef<'_>> {
+        (0..self.len()).map(move |local| self.row_at(local))
     }
 
     /// Looks up a row by its global id
@@ -202,6 +219,8 @@ impl Segment {
     ) -> Self {
         let (names_lower, lower_offsets) = lowercase_arena(&names, &name_offsets);
         Self {
+            epoch: 0,
+            dead: vec![false; keys.len()],
             keys,
             parents,
             flags,
@@ -303,6 +322,16 @@ impl<'a> RowRef<'a> {
         let end = offsets[self.local + 1] as usize;
         &self.segment.names_lower[start..end]
     }
+
+    /// True when this row tombstones an older row with the same id
+    pub fn is_dead(self) -> bool {
+        self.segment.dead[self.local]
+    }
+
+    /// Publication order of the owning segment
+    pub fn epoch(self) -> u64 {
+        self.segment.epoch
+    }
 }
 
 /// Collects rows for a [`Segment`]. Keys must be pushed in increasing order
@@ -311,6 +340,7 @@ pub struct SegmentBuilder {
     keys: Vec<RowId>,
     parents: Vec<RowId>,
     flags: Vec<RowFlags>,
+    dead: Vec<bool>,
     names: Vec<u8>,
     name_offsets: Vec<u32>,
     names_lower: Vec<u8>,
@@ -349,18 +379,40 @@ impl SegmentBuilder {
         self.keys.push(key);
         self.parents.push(parent);
         self.flags.push(flags);
+        self.dead.push(false);
         self.names.extend_from_slice(name.as_bytes());
         self.name_offsets.push(self.names.len() as u32);
         self.names_lower.extend_from_slice(name_lower.as_bytes());
         self.lower_offsets.push(self.names_lower.len() as u32);
     }
 
-    /// Freezes the collected rows into a segment
+    /// Appends a tombstone that removes an older row with the same key
+    pub fn push_tombstone(&mut self, key: RowId) {
+        self.keys.push(key);
+        self.parents.push(0);
+        self.flags.push(RowFlags::default());
+        self.dead.push(true);
+        self.name_offsets.push(self.names.len() as u32);
+        self.lower_offsets.push(self.names_lower.len() as u32);
+    }
+
+    /// Freezes the collected rows into a base segment
     pub fn finish(self) -> Segment {
+        self.finish_with_epoch(0)
+    }
+
+    /// Freezes the collected rows into a delta segment
+    pub fn finish_delta(self, epoch: u64) -> Segment {
+        self.finish_with_epoch(epoch)
+    }
+
+    fn finish_with_epoch(self, epoch: u64) -> Segment {
         Segment {
+            epoch,
             keys: self.keys,
             parents: self.parents,
             flags: self.flags,
+            dead: self.dead,
             names: self.names,
             name_offsets: self.name_offsets,
             names_lower: self.names_lower,
@@ -370,50 +422,83 @@ impl SegmentBuilder {
 }
 
 /// An immutable view of the index. Segments are kept ordered by first key
+/// An immutable view of the index
+///
+/// Base segments are ordered by first key and have disjoint key ranges.
+/// Deltas are newer, may overlap the base, and resolve newest first
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    segments: Vec<Arc<Segment>>,
+    base: Vec<Arc<Segment>>,
+    deltas: Vec<Arc<Segment>>,
 }
 
 impl Snapshot {
-    /// Inserts a segment, keeping segments ordered by first key
+    /// Inserts a segment: base segments stay ordered, deltas append
     pub fn push(&mut self, segment: Arc<Segment>) {
+        if segment.is_empty() {
+            return;
+        }
+        if segment.epoch() > 0 {
+            self.deltas.push(segment);
+            return;
+        }
         let Some(first) = segment.first_key() else {
             return;
         };
         let position = self
-            .segments
+            .base
             .partition_point(|existing| existing.first_key().is_some_and(|key| key < first));
-        self.segments.insert(position, segment);
+        self.base.insert(position, segment);
     }
 
-    /// Total number of rows
+    /// True when deltas still overlap the base
+    pub fn has_deltas(&self) -> bool {
+        !self.deltas.is_empty()
+    }
+
+    /// Number of delta segments waiting for compaction
+    pub fn delta_count(&self) -> usize {
+        self.deltas.len()
+    }
+
+    /// Base segments in key order
+    pub fn segments(&self) -> &[Arc<Segment>] {
+        &self.base
+    }
+
+    /// Total number of live rows
     pub fn len(&self) -> usize {
-        self.segments.iter().map(|segment| segment.len()).sum()
+        self.iter().count()
     }
 
-    /// Returns true when there are no segments
+    /// Returns true when nothing was indexed
     pub fn is_empty(&self) -> bool {
-        self.segments.is_empty()
+        self.base.is_empty() && self.deltas.is_empty()
     }
 
     /// Heap bytes held by every segment in this snapshot
     pub fn heap_size(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.segments.capacity() * std::mem::size_of::<Arc<Segment>>()
+            + (self.base.capacity() + self.deltas.capacity()) * std::mem::size_of::<Arc<Segment>>()
             + self
-                .segments
+                .base
                 .iter()
+                .chain(self.deltas.iter())
                 .map(|segment| segment.heap_size())
                 .sum::<usize>()
     }
 
-    /// Looks up a row by its global id
+    /// Looks up the newest live row for a global id
     pub fn row(&self, id: RowId) -> Option<RowRef<'_>> {
+        for delta in self.deltas.iter().rev() {
+            if let Some(row) = delta.row(id) {
+                return (!row.is_dead()).then_some(row);
+            }
+        }
         let position = self
-            .segments
+            .base
             .partition_point(|segment| segment.first_key().is_some_and(|first| first <= id));
-        let segment = self.segments.get(position.checked_sub(1)?)?;
+        let segment = self.base.get(position.checked_sub(1)?)?;
         segment.row(id)
     }
 
@@ -437,25 +522,85 @@ impl Snapshot {
         Some(parts.join("\\"))
     }
 
-    /// All segments in key order
-    pub fn segments(&self) -> &[Arc<Segment>] {
-        &self.segments
-    }
-
     /// Largest row id across every segment
     pub fn max_key(&self) -> Option<RowId> {
-        self.segments
+        self.base
             .iter()
+            .chain(self.deltas.iter())
             .filter_map(|segment| segment.last_key())
             .max()
     }
 
-    /// Iterates every row in the snapshot
+    /// Iterates every live row; newest overrides win
     pub fn iter(&self) -> impl Iterator<Item = RowRef<'_>> {
-        self.segments
+        let overrides = self.latest_overrides();
+        let overridden: HashSet<RowId> = overrides.keys().copied().collect();
+        let base = self
+            .base
             .iter()
-            .flat_map(|segment| (0..segment.len()).map(move |local| RowRef { segment, local }))
+            .flat_map(|segment| segment.rows())
+            .filter(move |row| !overridden.contains(&row.id()));
+        let delta = overrides.into_values().flatten();
+        base.chain(delta)
     }
+
+    fn latest_overrides(&self) -> HashMap<RowId, Option<RowRef<'_>>> {
+        let mut overrides = HashMap::new();
+        for delta in &self.deltas {
+            for row in delta.rows() {
+                overrides.insert(row.id(), (!row.is_dead()).then_some(row));
+            }
+        }
+        overrides
+    }
+
+    /// Fraction of the base that deltas have tombstoned
+    pub fn dead_ratio(&self) -> f32 {
+        let base = self.base.iter().map(|segment| segment.len()).sum::<usize>();
+        let dead = self
+            .deltas
+            .iter()
+            .flat_map(|delta| delta.rows())
+            .filter(|row| row.is_dead())
+            .count();
+        dead as f32 / base.max(1) as f32
+    }
+
+    /// Merges base and deltas into one compact base
+    pub fn compacted(&self) -> Snapshot {
+        if self.deltas.is_empty() {
+            return self.clone();
+        }
+        let mut overrides = self.latest_overrides();
+        let mut builder = SegmentBuilder::new();
+        for segment in &self.base {
+            for row in segment.rows() {
+                match overrides.remove(&row.id()) {
+                    None => push_row(&mut builder, row),
+                    Some(None) => {}
+                    Some(Some(latest)) => push_row(&mut builder, latest),
+                }
+            }
+        }
+        let mut remaining: Vec<RowRef<'_>> = overrides.into_values().flatten().collect();
+        remaining.sort_by_key(|row| row.id());
+        for row in remaining {
+            push_row(&mut builder, row);
+        }
+        let mut snapshot = Snapshot::default();
+        snapshot.push(Arc::new(builder.finish()));
+        snapshot
+    }
+}
+
+fn push_row(builder: &mut SegmentBuilder, row: RowRef<'_>) {
+    builder.push(
+        row.id(),
+        row.parent(),
+        row.flags(),
+        row.name(),
+        row.name_lower(),
+    );
 }
 
 /// The published index. Readers load a snapshot without blocking the writer
@@ -514,6 +659,42 @@ impl Index {
     /// Increases after every publish, so the UI can tell when to search again
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Applies a delta segment on top of the current snapshot
+    pub fn apply_delta(&self, delta: Segment) {
+        if delta.is_empty() {
+            return;
+        }
+        if delta.epoch() == 0 {
+            tracing::warn!("ignoring a delta with epoch zero");
+            return;
+        }
+        let delta = Arc::new(delta);
+        self.current.rcu(|current| {
+            let mut next = Snapshot::clone(current);
+            next.push(Arc::clone(&delta));
+            Arc::new(next)
+        });
+        self.generation.fetch_add(1, Ordering::Release);
+        self.ping();
+    }
+
+    /// True when the deltas should be merged into the base
+    pub fn needs_compaction(&self) -> bool {
+        const MAX_DELTAS: usize = 8;
+        const MAX_DEAD_RATIO: f32 = 0.05;
+
+        let snapshot = self.current.load();
+        snapshot.delta_count() >= MAX_DELTAS || snapshot.dead_ratio() > MAX_DEAD_RATIO
+    }
+
+    /// Merges base and deltas into one base snapshot
+    pub fn compact(&self) {
+        let compacted = self.current.load_full().compacted();
+        self.current.store(Arc::new(compacted));
+        self.generation.fetch_add(1, Ordering::Release);
+        self.ping();
     }
 
     /// Replaces the whole snapshot and bumps the generation

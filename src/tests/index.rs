@@ -144,6 +144,62 @@ fn priority_flag_inherits_down_the_tree() {
 }
 
 #[test]
+fn deltas_override_and_tombstone_rows() {
+    let index = Index::new();
+    let mut base = SegmentBuilder::new();
+    base.push(1, 0, RowFlags::default(), "C:", "c:");
+    base.push(2, 1, RowFlags::default().with_directory(true), "old", "old");
+    base.push(3, 2, RowFlags::default(), "child.txt", "child.txt");
+    index.publish(base.finish());
+
+    let mut delta = SegmentBuilder::new();
+    delta.push(
+        2,
+        1,
+        RowFlags::default().with_directory(true),
+        "renamed",
+        "renamed",
+    );
+    delta.push_tombstone(3);
+    index.apply_delta(delta.finish_delta(1));
+
+    let snapshot = index.load_full();
+    assert!(snapshot.has_deltas());
+    assert_eq!(snapshot.row(2).expect("renamed row").name(), "renamed");
+    assert!(snapshot.row(3).is_none());
+    // Paths resolve the renamed parent through the delta
+    assert_eq!(snapshot.path(2).as_deref(), Some("C:\\renamed"));
+
+    let names = snapshot.iter().map(|row| row.name()).collect::<Vec<_>>();
+    assert!(names.contains(&"renamed"));
+    assert!(!names.contains(&"old"));
+    assert!(!names.contains(&"child.txt"));
+}
+
+#[test]
+fn compaction_preserves_the_live_view() {
+    let index = Index::new();
+    let mut base = SegmentBuilder::new();
+    base.push(1, 0, RowFlags::default(), "C:", "c:");
+    base.push(2, 1, RowFlags::default(), "keep.txt", "keep.txt");
+    base.push(3, 1, RowFlags::default(), "drop.txt", "drop.txt");
+    index.publish(base.finish());
+
+    let mut delta = SegmentBuilder::new();
+    delta.push(2, 1, RowFlags::default(), "renamed.txt", "renamed.txt");
+    delta.push_tombstone(3);
+    index.apply_delta(delta.finish_delta(1));
+    assert!(index.needs_compaction() || !index.load_full().has_deltas());
+
+    index.compact();
+    let snapshot = index.load_full();
+    assert!(!snapshot.has_deltas());
+    assert_eq!(snapshot.row(2).expect("row").name(), "renamed.txt");
+    assert!(snapshot.row(3).is_none());
+    assert_eq!(snapshot.len(), 2);
+}
+
+#[test]
 fn walker_indexes_a_real_directory_end_to_end() {
     let dir = std::env::temp_dir().join(format!("discover-walk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

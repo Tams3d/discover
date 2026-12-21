@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use memchr::memmem;
 use rayon::prelude::*;
 
-use crate::index::{RowId, Segment, Snapshot};
+use crate::index::{RowId, RowRef, Segment, Snapshot};
 
 /// Rows scanned between cancellation checks inside a chunk
 const CANCEL_INTERVAL: usize = 4_096;
@@ -33,6 +33,13 @@ pub fn search_snapshot(
     let tokens = Tokens::new(query);
     if tokens.is_empty() || limit == 0 {
         return Vec::new();
+    }
+
+    // Deltas override base rows, so the merged view is scanned sequentially
+    if snapshot.has_deltas() {
+        let mut results = scan_rows(snapshot.iter(), &tokens, cancel, limit);
+        results.sort_unstable();
+        return results.into_iter().map(|(_, _, id)| id).collect();
     }
 
     let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(limit + 1);
@@ -102,6 +109,53 @@ fn work_items(snapshot: &Snapshot) -> Vec<(&Segment, usize, usize)> {
     items
 }
 
+/// Matches one row against the query tokens
+fn match_row(row: RowRef<'_>, anchor: &memmem::Finder<'_>, rest: &[String]) -> Option<Candidate> {
+    let name = row.name_lower_bytes();
+    let offset = anchor.find(name)?;
+    if !rest
+        .iter()
+        .all(|token| memmem::find(name, token.as_bytes()).is_some())
+    {
+        return None;
+    }
+    // Priority rows (user documents) win, then prefix matches, then the rest
+    let tier = if row.flags().is_priority() {
+        0
+    } else if offset == 0 {
+        1
+    } else {
+        2
+    };
+    Some((tier, name.len(), row.id()))
+}
+
+/// Bounded top-k over any row iterator
+fn scan_rows<'a>(
+    rows: impl Iterator<Item = RowRef<'a>>,
+    tokens: &Tokens,
+    cancel: Option<(&AtomicU64, u64)>,
+    limit: usize,
+) -> Vec<Candidate> {
+    let anchor = memmem::Finder::new(tokens.anchor().as_bytes());
+    let rest = &tokens.ordered()[1..];
+    let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(limit + 1);
+
+    for (position, row) in rows.enumerate() {
+        if position % CANCEL_INTERVAL == 0 && is_cancelled(cancel) {
+            break;
+        }
+        if let Some(candidate) = match_row(row, &anchor, rest) {
+            best.push(candidate);
+            if best.len() > limit {
+                best.pop();
+            }
+        }
+    }
+
+    best.into_vec()
+}
+
 /// Top-k for one chunk of a segment
 fn scan_range(
     segment: &Segment,
@@ -113,41 +167,12 @@ fn scan_range(
     if is_cancelled(cancel) {
         return Vec::new();
     }
-    let anchor = memmem::Finder::new(tokens.anchor().as_bytes());
-    let rest = &tokens.ordered()[1..];
-    let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(limit + 1);
-
-    for local in range {
-        if (local % CANCEL_INTERVAL) == 0 && is_cancelled(cancel) {
-            break;
-        }
-        let row = segment.row_at(local);
-        let name = row.name_lower_bytes();
-        let Some(offset) = anchor.find(name) else {
-            continue;
-        };
-        if !rest
-            .iter()
-            .all(|token| memmem::find(name, token.as_bytes()).is_some())
-        {
-            continue;
-        }
-
-        // Priority rows (user documents) win, then prefix matches, then the rest
-        let tier = if row.flags().is_priority() {
-            0
-        } else if offset == 0 {
-            1
-        } else {
-            2
-        };
-        best.push((tier, name.len(), row.id()));
-        if best.len() > limit {
-            best.pop();
-        }
-    }
-
-    best.into_vec()
+    scan_rows(
+        range.map(|local| segment.row_at(local)),
+        tokens,
+        cancel,
+        limit,
+    )
 }
 
 fn merge(best: &mut BinaryHeap<Candidate>, partial: Vec<Candidate>, limit: usize) {
