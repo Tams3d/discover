@@ -199,14 +199,27 @@ fn fallback_drive_roots() -> Vec<PathBuf> {
     }
 }
 
+/// Local fixed, removable and RAM disks. Network drives are skipped by
+/// default: crawling a share is slow and leaks directory listings off-machine
 #[cfg(windows)]
 fn drive_letters() -> Vec<char> {
-    use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+
+    // Documented GetDriveTypeW return values
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_RAMDISK: u32 = 6;
     // SAFETY: GetLogicalDrives has no pointers/aliases and returns a bitmask
     let mask = unsafe { GetLogicalDrives() };
     (0..26u32)
         .filter(|&i| (mask & (1 << i)) != 0)
         .map(|i| (b'A' + i as u8) as char)
+        .filter(|&letter| {
+            let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+            // SAFETY: root is a NUL-terminated UTF-16 string
+            let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+            matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK)
+        })
         .collect()
 }
 
