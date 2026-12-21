@@ -4,10 +4,11 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::cache::{self, VolumeJournal};
+use crate::cache::{self, JournalState, VolumeJournal};
 use crate::config::{self, Config};
 use crate::rules::Rules;
 
+use super::delta::{self, SourceMap};
 #[cfg(windows)]
 use super::mft_win;
 use super::{Index, RescanRequest, Snapshot, lock, roots, walk};
@@ -45,6 +46,10 @@ fn run_indexer(index: Arc<Index>, config: config::Shared) {
         }
     };
 
+    // Record the journal position before scanning: anything that changes
+    // during the scan must make the next start rescan
+    let journals_before_scan = journal_states();
+
     // Without a cache the scan streams into the live index so results appear
     // early; a current cache skips the scan entirely
     if index.load_full().is_empty() {
@@ -55,13 +60,14 @@ fn run_indexer(index: Arc<Index>, config: config::Shared) {
         rebuild(&index, &rules);
     }
 
-    if let Err(err) = cache::save(&index.load_full(), rules_hash, &journal_states()) {
+    if let Err(err) = cache::save(&index.load_full(), rules_hash, &journals_before_scan) {
         tracing::warn!(%err, "failed to save the index cache");
     }
     index.set_indexing(false);
     spawn_cache_writer(Arc::clone(&index), Arc::clone(&config));
 
-    spawn_watchers(&index);
+    // Watchers replay from the position after the scan
+    spawn_watchers(&index, &journal_states());
 
     // Later rebuilds are requested by the tray, the config or a watcher
     let mut last_scan: Option<std::time::Instant> = None;
@@ -81,16 +87,23 @@ fn run_indexer(index: Arc<Index>, config: config::Shared) {
 
         index.set_indexing(true);
         let rules = rules_for(&config.load_full());
+        // Same as above: the position is taken before the rebuild
+        let journals = journal_states();
         rebuild(&index, &rules);
         index.set_indexing(false);
         last_scan = Some(std::time::Instant::now());
-        if let Err(err) = cache::save(
-            &index.load_full(),
-            config.load().settings_hash(),
-            &journal_states(),
-        ) {
+        if let Err(err) = cache::save(&index.load_full(), config.load().settings_hash(), &journals)
+        {
             tracing::warn!(%err, "failed to save the index cache");
         }
+    }
+}
+
+/// Saves the current index to the cache file
+pub fn persist(index: &Index, rules_hash: u64) {
+    match cache::save(&index.load_full(), rules_hash, &journal_states()) {
+        Ok(()) => tracing::info!("index cache saved"),
+        Err(err) => tracing::warn!(%err, "failed to save the index cache"),
     }
 }
 
@@ -159,8 +172,8 @@ fn journal_is_current(cached: &[VolumeJournal]) -> bool {
     }
 }
 
-/// Feeds file system changes into the rescan channel
-fn spawn_watchers(index: &Arc<Index>) {
+/// Feeds file system changes into the index
+fn spawn_watchers(index: &Arc<Index>, journals: &[VolumeJournal]) {
     let directory_index = Arc::clone(index);
     crate::watcher::spawn_dirs(
         roots::priority_paths().to_vec(),
@@ -171,10 +184,17 @@ fn spawn_watchers(index: &Arc<Index>) {
     #[cfg(windows)]
     for root in roots::discover_roots() {
         if let roots::RootKind::NtfsVolume(letter) = root.kind {
-            let journal_index = Arc::clone(index);
-            mft_win::spawn_journal_watcher(letter, move || {
-                journal_index.request_background_rescan();
-            });
+            // With a known journal position changes can be applied as deltas;
+            // otherwise fall back to rescanning when the journal moves
+            match journals.iter().find(|journal| journal.letter == letter) {
+                Some(journal) => spawn_delta_watcher(letter, Arc::clone(index), journal.state),
+                None => {
+                    let journal_index = Arc::clone(index);
+                    mft_win::spawn_journal_watcher(letter, move || {
+                        journal_index.request_background_rescan();
+                    });
+                }
+            }
         }
     }
 
@@ -184,6 +204,69 @@ fn spawn_watchers(index: &Arc<Index>) {
         loop {
             std::thread::sleep(Duration::from_secs(1800));
             periodic.request_rescan();
+        }
+    });
+}
+
+/// Replays USN journal changes into the index as deltas
+#[cfg(windows)]
+fn spawn_delta_watcher(letter: char, index: Arc<Index>, start: JournalState) {
+    std::thread::spawn(move || {
+        let mut state = start;
+        let mut sources = SourceMap::build(&index.load_full());
+        loop {
+            let before = index.generation();
+            match mft_win::read_journal(letter, state) {
+                Ok(read) => {
+                    state.next_usn = read.next_usn;
+                    if read.changes.is_empty() {
+                        continue;
+                    }
+                    let snapshot = index.load_full();
+                    let epoch = index.next_epoch();
+                    if let Some(segment) = delta::build_delta(
+                        read.changes,
+                        &mut sources,
+                        &snapshot,
+                        index.ids(),
+                        epoch,
+                    ) {
+                        index.apply_delta(segment);
+                    }
+                    if index.needs_compaction() {
+                        index.compact();
+                    }
+                    // A rescan or compaction changed row ids under us
+                    let after = index.generation();
+                    if after != before && after != before + 1 {
+                        sources = SourceMap::build(&index.load_full());
+                        match mft_win::query_journal(letter) {
+                            Ok(current) => state = current,
+                            Err(err) => {
+                                tracing::warn!(%err, "journal unavailable; stopping live updates");
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    // Journal reset or overflow: rebuild and restart from the
+                    // new position
+                    tracing::warn!(%err, "journal read failed; rescanning");
+                    index.request_background_rescan();
+                    std::thread::sleep(Duration::from_secs(30));
+                    match mft_win::query_journal(letter) {
+                        Ok(current) => {
+                            state = current;
+                            sources = SourceMap::build(&index.load_full());
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "journal unavailable; stopping live updates");
+                            return;
+                        }
+                    }
+                }
+            }
         }
     });
 }

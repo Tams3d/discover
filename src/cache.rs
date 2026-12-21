@@ -13,7 +13,7 @@ use crate::index::{RowFlags, RowId, Segment, Snapshot};
 
 /// Format marker; the version byte that follows is the only version
 const MAGIC: &[u8; 8] = b"DSCVCH\0\0";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 /// Hard caps applied to the untrusted cache file
 const MAX_SEGMENTS: usize = 100_000;
@@ -168,6 +168,7 @@ fn load_from(
             part.keys,
             part.parents,
             part.flags,
+            part.sources,
             part.names,
             part.name_offsets,
         );
@@ -223,6 +224,9 @@ fn write_segment(out: &mut Vec<u8>, segment: &Segment) {
     for flags in &segment.flags()[..count] {
         out.push(flags.bits());
     }
+    for source in &segment.sources()[..count] {
+        out.extend_from_slice(&source.to_le_bytes());
+    }
     out.extend_from_slice(&(segment.names().len() as u32).to_le_bytes());
     out.extend_from_slice(segment.names());
     out.extend_from_slice(&(segment.name_offsets().len() as u32).to_le_bytes());
@@ -243,6 +247,7 @@ fn read_segment(reader: &mut Reader<'_>) -> Option<SegmentParts> {
     }
     let parents = read_u64_vec(reader, count)?;
     let flags = read_u8_vec(reader, count)?;
+    let sources = read_u64_vec(reader, count)?;
 
     let names_len = reader.u32()? as usize;
     let names = reader.bytes(names_len)?.to_vec();
@@ -263,6 +268,7 @@ fn read_segment(reader: &mut Reader<'_>) -> Option<SegmentParts> {
         keys,
         parents,
         flags: flags.into_iter().map(RowFlags::from_bits).collect(),
+        sources,
         names,
         name_offsets,
     })
@@ -272,6 +278,7 @@ struct SegmentParts {
     keys: Vec<RowId>,
     parents: Vec<RowId>,
     flags: Vec<RowFlags>,
+    sources: Vec<u64>,
     names: Vec<u8>,
     name_offsets: Vec<u32>,
 }

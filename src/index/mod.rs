@@ -4,6 +4,7 @@
 //! from the parent links in [`Snapshot::path`] only when a result is shown
 
 pub mod build;
+pub mod delta;
 pub mod roots;
 pub mod walk;
 
@@ -13,7 +14,7 @@ pub mod mft_win;
 mod indexer;
 
 #[doc(inline)]
-pub use indexer::spawn_indexer;
+pub use indexer::{persist, spawn_indexer};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -119,6 +120,8 @@ pub struct Segment {
     parents: Vec<RowId>,
     flags: Vec<RowFlags>,
     dead: Vec<bool>,
+    /// Source key (packed volume + FRN); zero for walked rows
+    sources: Vec<u64>,
     names: Vec<u8>,
     name_offsets: Vec<u32>,
     names_lower: Vec<u8>,
@@ -160,6 +163,7 @@ impl Segment {
             + self.parents.capacity() * std::mem::size_of::<RowId>()
             + self.flags.capacity() * std::mem::size_of::<RowFlags>()
             + self.dead.capacity() / 8
+            + self.sources.capacity() * std::mem::size_of::<u64>()
             + self.names.capacity()
             + self.name_offsets.capacity() * std::mem::size_of::<u32>()
             + self.names_lower.capacity()
@@ -202,6 +206,10 @@ impl Segment {
         &self.flags
     }
 
+    pub(crate) fn sources(&self) -> &[u64] {
+        &self.sources
+    }
+
     pub(crate) fn names(&self) -> &[u8] {
         &self.names
     }
@@ -215,6 +223,7 @@ impl Segment {
         keys: Vec<RowId>,
         parents: Vec<RowId>,
         flags: Vec<RowFlags>,
+        sources: Vec<u64>,
         names: Vec<u8>,
         name_offsets: Vec<u32>,
     ) -> Self {
@@ -225,6 +234,7 @@ impl Segment {
             keys,
             parents,
             flags,
+            sources,
             names,
             name_offsets,
             names_lower,
@@ -333,6 +343,11 @@ impl<'a> RowRef<'a> {
     pub fn epoch(self) -> u64 {
         self.segment.epoch
     }
+
+    /// Source key (packed volume + FRN); zero for walked rows
+    pub fn source(self) -> u64 {
+        self.segment.sources[self.local]
+    }
 }
 
 /// Collects rows for a [`Segment`]. Keys must be pushed in increasing order
@@ -342,6 +357,7 @@ pub struct SegmentBuilder {
     parents: Vec<RowId>,
     flags: Vec<RowFlags>,
     dead: Vec<bool>,
+    sources: Vec<u64>,
     names: Vec<u8>,
     name_offsets: Vec<u32>,
     names_lower: Vec<u8>,
@@ -377,10 +393,24 @@ impl SegmentBuilder {
         name: &str,
         name_lower: &str,
     ) {
+        self.push_sourced(key, parent, flags, name, name_lower, 0);
+    }
+
+    /// Appends one row with the source key it came from
+    pub fn push_sourced(
+        &mut self,
+        key: RowId,
+        parent: RowId,
+        flags: RowFlags,
+        name: &str,
+        name_lower: &str,
+        source: u64,
+    ) {
         self.keys.push(key);
         self.parents.push(parent);
         self.flags.push(flags);
         self.dead.push(false);
+        self.sources.push(source);
         self.names.extend_from_slice(name.as_bytes());
         self.name_offsets.push(self.names.len() as u32);
         self.names_lower.extend_from_slice(name_lower.as_bytes());
@@ -393,6 +423,7 @@ impl SegmentBuilder {
         self.parents.push(0);
         self.flags.push(RowFlags::default());
         self.dead.push(true);
+        self.sources.push(0);
         self.name_offsets.push(self.names.len() as u32);
         self.lower_offsets.push(self.names_lower.len() as u32);
     }
@@ -414,6 +445,7 @@ impl SegmentBuilder {
             parents: self.parents,
             flags: self.flags,
             dead: self.dead,
+            sources: self.sources,
             names: self.names,
             name_offsets: self.name_offsets,
             names_lower: self.names_lower,
@@ -595,12 +627,13 @@ impl Snapshot {
 }
 
 fn push_row(builder: &mut SegmentBuilder, row: RowRef<'_>) {
-    builder.push(
+    builder.push_sourced(
         row.id(),
         row.parent(),
         row.flags(),
         row.name(),
         row.name_lower(),
+        row.source(),
     );
 }
 
@@ -610,6 +643,7 @@ pub struct Index {
     current: ArcSwap<Snapshot>,
     ids: RowIds,
     generation: AtomicU64,
+    epoch: AtomicU64,
     indexing: AtomicBool,
     notify: (async_channel::Sender<()>, async_channel::Receiver<()>),
     rescan: (
@@ -642,10 +676,16 @@ impl Index {
             current: ArcSwap::from_pointee(Snapshot::default()),
             ids: RowIds::new(),
             generation: AtomicU64::new(0),
+            epoch: AtomicU64::new(1),
             indexing: AtomicBool::new(true),
             notify: (notify, updates),
             rescan: (rescan, rescans),
         }
+    }
+
+    /// Next publication epoch for delta segments
+    pub fn next_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Asks the indexer to rebuild the index

@@ -11,7 +11,12 @@ fn sample_snapshot() -> Snapshot {
         let flags = RowFlags::default()
             .with_priority(position == 0)
             .with_directory(position == 2);
-        builder.push(key, parent, flags, name, &name.to_lowercase());
+        if position == 0 {
+            // A source key proves it survives the round trip
+            builder.push_sourced(key, parent, flags, name, &name.to_lowercase(), 42);
+        } else {
+            builder.push(key, parent, flags, name, &name.to_lowercase());
+        }
     }
     let mut snapshot = Snapshot::default();
     snapshot.push(Arc::new(builder.finish()));
@@ -72,6 +77,7 @@ fn round_trips_segments() {
     // The lowercase arena is rebuilt from the stored names
     assert_eq!(rows[0].name(), "Alpha.txt");
     assert_eq!(rows[0].name_lower(), "alpha.txt");
+    assert_eq!(rows[0].source(), 42);
     assert!(rows[0].flags().is_priority());
     assert!(rows[2].flags().is_directory());
     assert_eq!(rows[1].parent(), 1);

@@ -22,11 +22,21 @@ use crate::cache::JournalState;
 use crate::error::CoreError;
 use crate::index::Index;
 use crate::index::build::{RawRow, build_segment};
+use crate::index::delta::JournalChange;
 use crate::rules::{Attributes, Rules};
 use crate::usn;
 
 /// Absolute MFT record of the NTFS volume root
 const ROOT_RECORD: u64 = 5;
+
+/// Packs a drive letter and MFT record number into one source key
+///
+/// The record number uses the low 48 bits (the rest is the sequence number),
+/// so the volume fits in the top bits.
+pub fn pack_source(letter: char, record: u64) -> u64 {
+    let volume = (letter.to_ascii_uppercase() as u64).saturating_sub(u64::from(b'A'));
+    (volume << 48) | (record & 0x0000_FFFF_FFFF_FFFF)
+}
 
 /// Enumerates a volume's MFT and publishes the resulting segment
 pub fn scan_volume(
@@ -130,8 +140,8 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
             }
             let attributes = record.attributes;
             rows.push(RawRow {
-                key,
-                parent: record.parent.record_number(),
+                key: pack_source(letter, key),
+                parent: pack_source(letter, record.parent.record_number()),
                 name: record.name_lossy(),
                 is_dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
                 attributes: Attributes {
@@ -148,7 +158,7 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
     }
 
     rows.push(RawRow {
-        key: ROOT_RECORD,
+        key: pack_source(letter, ROOT_RECORD),
         parent: 0,
         name: format!("{letter}:"),
         is_dir: true,
@@ -195,6 +205,79 @@ pub fn spawn_journal_watcher(letter: char, on_change: impl Fn() + Send + 'static
             }
         }
     });
+}
+
+/// Changes read from a volume's USN journal
+#[derive(Debug)]
+pub struct JournalRead {
+    /// USN to continue from
+    pub next_usn: i64,
+    /// Changes since the requested position
+    pub changes: Vec<JournalChange>,
+}
+
+/// Reads journal changes since a known position
+pub fn read_journal(letter: char, start: JournalState) -> Result<JournalRead, CoreError> {
+    let handle = open_volume(letter)?;
+    let _guard = HandleGuard(handle);
+    read_journal_handle(handle, letter, start)
+}
+
+fn read_journal_handle(
+    handle: HANDLE,
+    letter: char,
+    start: JournalState,
+) -> Result<JournalRead, CoreError> {
+    use windows_sys::Win32::System::Ioctl::{FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0};
+
+    let mut data = READ_USN_JOURNAL_DATA_V0 {
+        StartUsn: start.next_usn,
+        ReasonMask: 0xFFFF_FFFF,
+        ReturnOnlyOnClose: 0,
+        // Wait in the kernel for up to a second instead of polling
+        Timeout: 1_000,
+        BytesToWaitFor: 1,
+        UsnJournalID: start.journal_id,
+    };
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut bytes_returned: u32 = 0;
+
+    // SAFETY: the handle is valid; data is a valid input buffer and buffer is
+    // a valid output buffer for the lengths passed
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_READ_USN_JOURNAL,
+            &mut data as *mut _ as *mut _,
+            std::mem::size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+            buffer.as_mut_ptr() as *mut _,
+            buffer.len() as u32,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(CoreError::Mft(format!(
+            "failed to read the USN journal: {err}"
+        )));
+    }
+
+    // The first 8 bytes are the next USN
+    let next_usn = usn::next_file_reference(&buffer)
+        .map(|value| value as i64)
+        .unwrap_or(start.next_usn);
+    let changes = usn::Records::new(&buffer[..bytes_returned as usize])
+        .map(|record| JournalChange {
+            file: pack_source(letter, record.file.record_number()),
+            parent: pack_source(letter, record.parent.record_number()),
+            name: record.name_lossy(),
+            reason: record.reason,
+            is_dir: record.attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+        })
+        .collect();
+
+    Ok(JournalRead { next_usn, changes })
 }
 
 /// Reads the current journal position of a volume

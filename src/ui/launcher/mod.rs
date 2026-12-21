@@ -205,6 +205,11 @@ impl Launcher {
         .detach();
     }
 
+    /// Saves the index to the cache before quitting
+    pub(crate) fn persist_index(&self) {
+        crate::index::persist(&self.index, self.config.load().settings_hash());
+    }
+
     /// Rebuilds the index and refreshes the app list
     pub(crate) fn request_rescan(&self, cx: &mut Context<Self>) {
         self.index.request_rescan();
@@ -222,10 +227,12 @@ impl Launcher {
         let Some(item) = self.selected_item().cloned() else {
             return;
         };
+        // Shell targets (packaged apps) are not filesystem paths
         if let Some(Action::Open(path)) = item
             .actions
             .iter()
             .find(|action| matches!(action, Action::Open(_)))
+            && !path.starts_with("shell:")
             && !std::path::Path::new(path).exists()
         {
             self.status = Some(format!("Not found: {path}"));

@@ -200,13 +200,14 @@ pub fn build_segment(
     let start = ids.allocate_many(kept.len());
     let mut builder = SegmentBuilder::new();
     for entry in kept {
+        let source = rows[entry.node].key;
         let name = std::mem::take(&mut rows[entry.node].name);
         let name_lower = name.to_lowercase();
         let parent = entry
             .parent_local
             .map_or(0, |local| start + RowId::from(local));
         let key = start + builder.len() as RowId;
-        builder.push(key, parent, entry.flags, &name, &name_lower);
+        builder.push_sourced(key, parent, entry.flags, &name, &name_lower, source);
     }
     builder.finish()
 }

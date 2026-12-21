@@ -278,7 +278,10 @@ fn spawn_toggle_listener(
                     });
                 }
                 LauncherSignal::Quit => {
-                    cx.update(|cx| cx.quit());
+                    cx.update(|cx| {
+                        launcher.update(cx, |launcher, _| launcher.persist_index());
+                        cx.quit();
+                    });
                     break;
                 }
             }
