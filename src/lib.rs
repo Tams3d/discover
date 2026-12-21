@@ -6,6 +6,9 @@ pub mod logging;
 pub mod search;
 pub mod usn;
 
+mod single_instance;
+mod tray;
+
 mod autostart;
 mod cache;
 mod config;

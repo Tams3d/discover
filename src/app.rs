@@ -14,22 +14,59 @@ use gpui_kit::{
 use crate::error::AppError;
 use crate::ui::launcher::Launcher;
 
+/// Events that drive the launcher window
+#[derive(Clone, Copy, Debug)]
+enum LauncherSignal {
+    Toggle,
+    Show,
+    OpenData,
+    ViewLogs,
+    Quit,
+}
+
 /// Starts the launcher application
 pub fn run() {
+    // A second launch only asks the running instance to show itself
+    let Some(instance) = crate::single_instance::acquire() else {
+        return;
+    };
     crate::autostart::ensure_enabled();
-    let rx = spawn_hotkey_listener();
+
+    let (signals, incoming) = async_channel::bounded(8);
+
+    spawn_hotkey_listener(signals.clone());
+
+    let show_signals = signals.clone();
+    instance.spawn_show_waiter(move || {
+        let _ = show_signals.try_send(LauncherSignal::Show);
+    });
+
+    // The tray speaks its own command type; bridge it into the signal channel
+    let (tray_commands, tray_rx) = async_channel::unbounded();
+    crate::tray::spawn(tray_commands);
+    std::thread::spawn(move || {
+        while let Ok(command) = tray_rx.recv_blocking() {
+            let signal = match command {
+                crate::tray::TrayCommand::Show => LauncherSignal::Show,
+                crate::tray::TrayCommand::OpenData => LauncherSignal::OpenData,
+                crate::tray::TrayCommand::ViewLogs => LauncherSignal::ViewLogs,
+                crate::tray::TrayCommand::Quit => LauncherSignal::Quit,
+            };
+            if signals.send_blocking(signal).is_err() {
+                break;
+            }
+        }
+    });
 
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
 
         let opening = open_launcher_window(cx);
-        spawn_toggle_listener(cx, opening, rx);
+        spawn_toggle_listener(cx, opening, incoming);
     });
 }
 
-fn spawn_hotkey_listener() -> async_channel::Receiver<()> {
-    let (tx, rx) = async_channel::bounded(1);
-
+fn spawn_hotkey_listener(signals: async_channel::Sender<LauncherSignal>) {
     std::thread::spawn(move || {
         let manager = match GlobalHotKeyManager::new() {
             Ok(manager) => manager,
@@ -51,11 +88,11 @@ fn spawn_hotkey_listener() -> async_channel::Receiver<()> {
             if event.state != HotKeyState::Pressed {
                 return;
             }
-            match tx.try_send(()) {
+            match signals.try_send(LauncherSignal::Toggle) {
                 Ok(()) => {}
                 // A pending press already covers this one
-                Err(async_channel::TrySendError::Full(())) => {}
-                Err(async_channel::TrySendError::Closed(())) => {
+                Err(async_channel::TrySendError::Full(_)) => {}
+                Err(async_channel::TrySendError::Closed(_)) => {
                     tracing::debug!("launcher closed the hotkey channel");
                 }
             }
@@ -65,8 +102,6 @@ fn spawn_hotkey_listener() -> async_channel::Receiver<()> {
         // blocking message loop is enough - no polling
         run_message_loop();
     });
-
-    rx
 }
 
 #[cfg(target_os = "windows")]
@@ -118,6 +153,10 @@ fn open_launcher_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<La
         },
         cx,
         |window, cx| {
+            // Keep the launcher out of the taskbar and Alt+Tab
+            #[cfg(target_os = "windows")]
+            make_tool_window(window);
+
             crate::theme::apply(window, cx);
             window
                 .observe_window_appearance(|window, cx| {
@@ -133,7 +172,7 @@ fn open_launcher_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<La
 fn spawn_toggle_listener(
     cx: &mut App,
     opening: Task<Result<(AnyWindowHandle, Entity<Launcher>)>>,
-    rx: async_channel::Receiver<()>,
+    rx: async_channel::Receiver<LauncherSignal>,
 ) {
     cx.spawn(async move |cx| {
         let (window_handle, launcher) = match opening.await {
@@ -148,14 +187,49 @@ fn spawn_toggle_listener(
             set_launcher_visible(cx, window_handle, &launcher, false);
         });
 
-        while rx.recv().await.is_ok() {
-            cx.update(|cx| {
-                let visible = launcher.update(cx, |launcher, _| launcher.toggle_visible());
-                set_launcher_visible(cx, window_handle, &launcher, visible);
-            });
+        while let Ok(signal) = rx.recv().await {
+            match signal {
+                LauncherSignal::Toggle => {
+                    cx.update(|cx| {
+                        let visible = launcher.update(cx, |launcher, _| launcher.toggle_visible());
+                        set_launcher_visible(cx, window_handle, &launcher, visible);
+                    });
+                }
+                LauncherSignal::Show => {
+                    cx.update(|cx| set_launcher_visible(cx, window_handle, &launcher, true));
+                }
+                LauncherSignal::OpenData => open_folder(&data_directory()),
+                LauncherSignal::ViewLogs => open_folder(&crate::logging::log_directory()),
+                LauncherSignal::Quit => {
+                    cx.update(|cx| cx.quit());
+                    break;
+                }
+            }
         }
     })
     .detach();
+}
+
+/// Application data directory (`%LOCALAPPDATA%\discover`)
+fn data_directory() -> std::path::PathBuf {
+    let logs = crate::logging::log_directory();
+    logs.parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or(logs)
+}
+
+fn open_folder(directory: &std::path::Path) {
+    let command = if cfg!(target_os = "windows") {
+        std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join("explorer.exe")
+    } else {
+        std::path::PathBuf::from("xdg-open")
+    };
+    if let Err(err) = std::process::Command::new(command).arg(directory).spawn() {
+        tracing::error!(%err, path = %directory.display(), "failed to open the folder");
+    }
 }
 
 fn set_launcher_visible(
@@ -194,6 +268,35 @@ pub(crate) fn hide_window(window: &Window) {
 }
 
 #[cfg(target_os = "windows")]
+fn make_tool_window(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_TOOLWINDOW,
+    };
+
+    let hwnd = match HasWindowHandle::window_handle(window) {
+        Ok(handle) => match handle.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as _),
+            _ => None,
+        },
+        Err(err) => {
+            tracing::error!(?err, "failed to get the window handle");
+            None
+        }
+    };
+    let Some(hwnd) = hwnd else {
+        tracing::error!(err = %AppError::WindowHandle, "cannot set the tool window style");
+        return;
+    };
+
+    // SAFETY: hwnd is the live GPUI window and this runs on the UI thread
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW as isize);
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn set_window_visibility(window: &Window, visible: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};
@@ -222,8 +325,10 @@ fn set_window_visibility(window: &Window, visible: bool) {
 
 /// Places the launcher centred horizontally and 1/3 from the top of the screen
 fn window_bounds(window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
-    cx.primary_display()
-        .map(|display| {
+    cx.primary_display().map_or_else(
+        // Fallback: place window at top-left when display info is unavailable
+        || Bounds::new(point(px(0.), px(0.)), window_size),
+        |display| {
             let visible = display.visible_bounds();
             let origin = point(
                 visible.origin.x + (visible.size.width - window_size.width) * 0.5,
@@ -231,7 +336,6 @@ fn window_bounds(window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
             );
 
             Bounds::new(origin, window_size)
-        })
-        // Fallback: place window at top-left when display info is unavailable
-        .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), window_size))
+        },
+    )
 }

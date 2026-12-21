@@ -1,0 +1,267 @@
+//! System tray icon and menu
+//!
+//! The tray owns a hidden top-level window on its own thread. Left click shows
+//! the launcher, right click opens a themed menu. Menu picks are forwarded as
+//! [`TrayCommand`] values; the launcher decides what to do
+
+/// Actions the tray offers
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrayCommand {
+    Show,
+    OpenData,
+    ViewLogs,
+    Quit,
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+        DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
+        MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
+        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    };
+
+    use super::TrayCommand;
+
+    const WM_TRAY: u32 = WM_APP + 1;
+    const ICON_ID: u32 = 1;
+
+    /// Menu entries in display order
+    const MENU_ITEMS: &[(&str, TrayCommand)] = &[
+        ("Show launcher", TrayCommand::Show),
+        ("Open data folder", TrayCommand::OpenData),
+        ("View logs", TrayCommand::ViewLogs),
+        ("Quit", TrayCommand::Quit),
+    ];
+
+    static COMMANDS: OnceLock<async_channel::Sender<TrayCommand>> = OnceLock::new();
+
+    /// Starts the tray icon on its own message-loop thread
+    pub fn spawn(commands: async_channel::Sender<TrayCommand>) {
+        if COMMANDS.set(commands).is_err() {
+            tracing::debug!("tray already running");
+            return;
+        }
+        std::thread::spawn(run);
+    }
+
+    fn run() {
+        let class_name = wide("DiscoverTrayWindow");
+        let window_name = wide("Discover");
+        // SAFETY: a null request returns the handle of the running executable
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let class = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        // SAFETY: class is fully initialised and the name outlives the call
+        if unsafe { RegisterClassW(&class) } == 0 {
+            tracing::error!(
+                error = %std::io::Error::last_os_error(),
+                "failed to register the tray window class"
+            );
+            return;
+        }
+
+        // SAFETY: the class is registered; the window is never shown
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                window_name.as_ptr(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null_mut(),
+            )
+        };
+        if hwnd.is_null() {
+            tracing::error!(
+                error = %std::io::Error::last_os_error(),
+                "failed to create the tray window"
+            );
+            return;
+        }
+
+        add_icon(hwnd);
+
+        // SAFETY: zeroed MSG is valid for the Win32 message APIs
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: blocks on this thread's message queue and fills msg
+            let result = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+            if result == -1 {
+                tracing::error!(
+                    error = %std::io::Error::last_os_error(),
+                    "tray message loop failed"
+                );
+                break;
+            }
+            if result == 0 {
+                break;
+            }
+            // SAFETY: msg was filled by GetMessageW
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn add_icon(hwnd: HWND) {
+        // SAFETY: loads the shared system icon; a null instance is documented
+        let icon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+        let data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY,
+            hIcon: icon,
+            szTip: tip("Discover"),
+            ..Default::default()
+        };
+        // SAFETY: data is fully initialised and hwnd is a valid window
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
+            tracing::error!("failed to add the tray icon");
+        }
+    }
+
+    fn remove_icon(hwnd: HWND) {
+        let data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: ICON_ID,
+            ..Default::default()
+        };
+        // SAFETY: data is fully initialised and hwnd is a valid window
+        if unsafe { Shell_NotifyIconW(NIM_DELETE, &data) } == 0 {
+            tracing::debug!("failed to remove the tray icon");
+        }
+    }
+
+    fn forward(command: TrayCommand) {
+        let Some(commands) = COMMANDS.get() else {
+            return;
+        };
+        if commands.try_send(command).is_err() {
+            tracing::debug!("launcher closed the tray channel");
+        }
+    }
+
+    fn show_menu(hwnd: HWND) {
+        // SAFETY: creates an empty popup menu owned by this thread
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            tracing::error!("failed to create the tray menu");
+            return;
+        }
+        for (position, (label, _)) in MENU_ITEMS.iter().enumerate() {
+            // Separator before the last item (Quit)
+            if position + 1 == MENU_ITEMS.len() {
+                // SAFETY: menu is valid; a separator needs no text
+                unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) };
+            }
+            let label = wide(label);
+            // SAFETY: menu is valid and label is NUL-terminated UTF-16
+            unsafe { AppendMenuW(menu, MF_STRING, position + 1, label.as_ptr()) };
+        }
+
+        let mut point = POINT { x: 0, y: 0 };
+        // SAFETY: point is a valid out pointer for the cursor position
+        unsafe { GetCursorPos(&mut point) };
+
+        // SAFETY: menu is valid, hwnd is our tray window, and TPM_RETURNCMD
+        // makes the call return the picked id instead of posting WM_COMMAND
+        let picked = unsafe {
+            // The menu only dismisses itself when the owner is foreground
+            SetForegroundWindow(hwnd);
+            let picked = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY,
+                point.x,
+                point.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+            picked
+        };
+
+        if picked == 0 {
+            return;
+        }
+        if let Some((_, command)) = MENU_ITEMS.get(picked as usize - 1) {
+            forward(*command);
+        }
+    }
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match message {
+            WM_TRAY => {
+                match lparam as u32 {
+                    // Left click behaves like Discord's tray: show the app
+                    WM_LBUTTONUP => forward(TrayCommand::Show),
+                    WM_RBUTTONUP => show_menu(hwnd),
+                    _ => {}
+                }
+                0
+            }
+            WM_DESTROY => {
+                remove_icon(hwnd);
+                // SAFETY: ends this thread's message loop
+                unsafe { PostQuitMessage(0) };
+                0
+            }
+            // SAFETY: forwards unhandled messages to the default procedure
+            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        }
+    }
+
+    fn tip(text: &str) -> [u16; 128] {
+        let mut tip = [0u16; 128];
+        for (slot, unit) in tip.iter_mut().zip(text.encode_utf16()) {
+            *slot = unit;
+        }
+        tip
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(Some(0)).collect()
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use imp::spawn;
+
+#[cfg(not(target_os = "windows"))]
+pub fn spawn(_commands: async_channel::Sender<TrayCommand>) {}
