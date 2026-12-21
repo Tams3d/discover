@@ -36,6 +36,7 @@ impl std::fmt::Display for ItemId {
 pub enum Action {
     Open(String),
     RevealInFolder(PathBuf),
+    CopyText(String),
 }
 
 #[derive(Clone, Debug)]

@@ -47,6 +47,7 @@ impl Provider for AppProvider {
                 actions: vec![
                     Action::Open(app.path.clone()),
                     Action::RevealInFolder(PathBuf::from(&app.path)),
+                    Action::CopyText(app.path.clone()),
                 ],
             });
         }

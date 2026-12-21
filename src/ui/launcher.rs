@@ -28,6 +28,8 @@ pub struct Launcher {
     frecency: Arc<FrecencyStore>,
     results: Vec<Item>,
     selected: usize,
+    /// Short-lived message shown above the results (open errors, copy feedback)
+    status: Option<String>,
     /// Debounce plus search pipeline; replacing it cancels the old one
     search_task: Option<Task<()>>,
     visible: bool,
@@ -75,6 +77,7 @@ impl Launcher {
                 this.focus_input(window, cx);
             } else {
                 // Losing focus hides the launcher, like Raycast
+                this.clear_query(window, cx);
                 this.hide(window);
             }
         })
@@ -126,6 +129,7 @@ impl Launcher {
             frecency,
             results: Vec::new(),
             selected: 0,
+            status: None,
             search_task: None,
             visible: false,
             scroll_handle: ScrollHandle::new(),
@@ -180,17 +184,50 @@ impl Launcher {
         let Some(item) = self.selected_item().cloned() else {
             return;
         };
+        if let Some(Action::Open(path)) = item
+            .actions
+            .iter()
+            .find(|action| matches!(action, Action::Open(_)))
+            && !std::path::Path::new(path).exists()
+        {
+            self.status = Some(format!("Not found: {path}"));
+            cx.refresh_windows();
+            return;
+        }
         self.record_launch(&item.id);
-        open_item(&item);
+        open_item(&item, cx);
 
-        // Consume the query: the launcher starts fresh next time it is shown
+        self.clear_query(window, cx);
+        self.hide(window);
+    }
+
+    /// Empties the query and the result list, and shrinks the window back
+    fn clear_query(&mut self, window: &mut Window, cx: &mut App) {
+        // Cancel any in-flight search so it cannot repaint stale results
+        self.search_task = None;
+        self.search_generation.fetch_add(1, Ordering::Relaxed);
+
         self.input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
         self.results.clear();
         self.selected = 0;
+        self.status = None;
+        window.resize(size(px(WINDOW_WIDTH), px(ROW_HEIGHT)));
+    }
 
-        self.hide(window);
+    fn copy_selected(&mut self, cx: &mut App) {
+        let Some(item) = self.selected_item() else {
+            return;
+        };
+        let Some(Action::CopyText(text)) = item
+            .actions
+            .iter()
+            .find(|action| matches!(action, Action::CopyText(_)))
+        else {
+            return;
+        };
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
     }
 
     fn reveal_selected(&mut self) {
@@ -215,6 +252,7 @@ impl Launcher {
     }
 
     fn on_query_change(&mut self, cx: &mut Context<Self>) {
+        self.status = None;
         self.schedule_search(cx);
     }
 
@@ -271,7 +309,8 @@ impl Launcher {
     }
 
     fn desired_height(&self) -> f32 {
-        ROW_HEIGHT + self.results.len().min(VISIBLE_RESULTS) as f32 * RESULT_HEIGHT
+        let rows = self.results.len().min(VISIBLE_RESULTS) + usize::from(self.status.is_some());
+        ROW_HEIGHT + rows as f32 * RESULT_HEIGHT
     }
 }
 
@@ -315,26 +354,39 @@ fn file_item(path: &str, name: &str, is_dir: bool) -> Item {
     Item {
         id: ItemId(format!("file:{path}")),
         title: name.to_owned(),
-        subtitle: Some(path.to_owned()),
+        subtitle: Some(display_path(path, is_dir).into_owned()),
         score: if is_dir { 8.0 } else { 10.0 },
         actions: vec![
             Action::Open(path.to_owned()),
             Action::RevealInFolder(std::path::PathBuf::from(path)),
+            Action::CopyText(path.to_owned()),
         ],
     }
 }
 
-fn open_item(item: &Item) {
+/// Marks directories with a trailing separator in the displayed path
+fn display_path(path: &str, is_dir: bool) -> std::borrow::Cow<'_, str> {
+    if is_dir && !path.ends_with('\\') {
+        std::borrow::Cow::Owned(format!("{path}\\"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
+fn open_item(item: &Item, cx: &mut App) {
     let Some(action) = item.actions.first() else {
         return;
     };
-    dispatch_action(action);
+    dispatch_action(action, cx);
 }
 
-fn dispatch_action(action: &Action) {
+fn dispatch_action(action: &Action, cx: &mut App) {
     match action {
         Action::Open(path) => open_path(path),
         Action::RevealInFolder(path) => reveal_in_folder(path),
+        Action::CopyText(text) => {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
+        }
     }
 }
 
@@ -414,6 +466,10 @@ fn open_path(_path: &str) {}
 #[cfg(not(target_os = "windows"))]
 fn reveal_in_folder(_path: &std::path::Path) {}
 
+#[cfg(test)]
+#[path = "../tests/launcher.rs"]
+mod tests;
+
 impl Render for Launcher {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -439,7 +495,12 @@ impl Render for Launcher {
                         cx.notify();
                     }
                     "escape" => {
+                        this.clear_query(window, cx);
                         this.hide(window);
+                        cx.stop_propagation();
+                    }
+                    "c" if control && event.keystroke.modifiers.shift => {
+                        this.copy_selected(cx);
                         cx.stop_propagation();
                     }
                     "enter" if control => {
@@ -474,6 +535,19 @@ impl Render for Launcher {
                             .text_color(theme.foreground),
                     ),
             )
+            .children(self.status.clone().map(|status| {
+                div()
+                    .h(px(RESULT_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(20.))
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .truncate()
+                    .child(status)
+            }))
             .child(render_results(
                 &self.results,
                 self.selected,
