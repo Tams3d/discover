@@ -7,18 +7,17 @@ use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use crate::config::{MAX_RESULTS, RESULT_HEIGHT, ROW_HEIGHT, SEARCH_DEBOUNCE, WINDOW_WIDTH};
-use crate::search::{self, FileEntry, IndexMessage};
-
 use crate::error::AppError;
+use crate::index::{self, Index, Snapshot};
 use crate::providers::apps::AppProvider;
 use crate::providers::frecency::FrecencyStore;
 use crate::providers::{Action, Item, ItemId, Provider, Query};
+use crate::search;
 use crate::ui::results::render_results;
 
 struct SearchRequest {
     query: String,
-    priority: Arc<Vec<FileEntry>>,
-    regular: Arc<Vec<FileEntry>>,
+    snapshot: Arc<Snapshot>,
     apps: Arc<AppProvider>,
     frecency: Arc<FrecencyStore>,
     generation: u64,
@@ -33,13 +32,12 @@ struct SearchResponse {
 /// Search bar view for the launcher window
 pub struct Launcher {
     input: Entity<InputState>,
-    priority_entries: Arc<Vec<FileEntry>>,
-    entries: Arc<Vec<FileEntry>>,
+    index: Arc<Index>,
+    index_generation: u64,
     apps: Arc<AppProvider>,
     frecency: Arc<FrecencyStore>,
     results: Vec<Item>,
     selected: usize,
-    index_rx: mpsc::Receiver<IndexMessage>,
     search_tx: mpsc::Sender<SearchRequest>,
     search_rx: mpsc::Receiver<SearchResponse>,
     pending_search: bool,
@@ -55,8 +53,8 @@ impl Launcher {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search apps and files..."));
         input.update(cx, |state, cx| state.focus(window, cx));
 
-        let (tx, rx) = mpsc::channel();
-        search::spawn_index(tx);
+        let index = Arc::new(Index::new());
+        index::spawn_indexer(Arc::clone(&index));
 
         let (search_tx, search_rx_worker) = mpsc::channel::<SearchRequest>();
         let (result_tx, result_rx) = mpsc::channel::<SearchResponse>();
@@ -84,20 +82,10 @@ impl Launcher {
                     break;
                 };
                 this.update(cx, |this, cx| {
-                    let mut index_changed = false;
-                    while let Ok(message) = this.index_rx.try_recv() {
-                        match message {
-                            IndexMessage::Replace { priority, regular } => {
-                                this.priority_entries = Arc::new(priority);
-                                this.entries = Arc::new(regular);
-                                index_changed = true;
-                            }
-                            IndexMessage::Append { priority, regular } => {
-                                Arc::make_mut(&mut this.priority_entries).extend(priority);
-                                Arc::make_mut(&mut this.entries).extend(regular);
-                                index_changed = true;
-                            }
-                        }
+                    let generation = this.index.generation();
+                    let index_changed = generation != this.index_generation;
+                    if index_changed {
+                        this.index_generation = generation;
                     }
 
                     let latest_response = this.search_rx.try_recv().ok();
@@ -139,13 +127,12 @@ impl Launcher {
 
         Self {
             input,
-            priority_entries: Arc::new(Vec::new()),
-            entries: Arc::new(Vec::new()),
+            index,
+            index_generation: 0,
             apps,
             frecency,
             results: Vec::new(),
             selected: 0,
-            index_rx: rx,
             search_tx,
             search_rx: result_rx,
             pending_search: false,
@@ -221,8 +208,7 @@ impl Launcher {
         let generation = self.search_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let request = SearchRequest {
             query,
-            priority: Arc::clone(&self.priority_entries),
-            regular: Arc::clone(&self.entries),
+            snapshot: self.index.load_full(),
             apps: Arc::clone(&self.apps),
             frecency: Arc::clone(&self.frecency),
             generation,
@@ -249,54 +235,32 @@ fn run_search_worker(rx: mpsc::Receiver<SearchRequest>, tx: mpsc::Sender<SearchR
             item.score *= request.frecency.boost(&item.id.0);
         }
 
-        let mut file_items = Vec::new();
-        let _ = search::search_stream(
-            &request.priority,
-            &request.regular,
+        let file_ids = search::search_snapshot(
+            &request.snapshot,
             &request.query,
             MAX_RESULTS,
             Some((&request.current_generation, request.generation)),
-            |partial| {
-                let mapped = partial
-                    .iter()
-                    .map(file_item)
-                    .map(|mut item| {
-                        item.score *= request.frecency.boost(&item.id.0);
-                        item
-                    })
-                    .collect::<Vec<_>>();
-                let mut merged = items.clone();
-                merged.extend(mapped.clone());
-                merged.sort_by(|a, b| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                merged.truncate(MAX_RESULTS);
-                if tx
-                    .send(SearchResponse {
-                        query: request.query.clone(),
-                        results: merged,
-                    })
-                    .is_err()
-                {
-                    tracing::debug!("launcher closed the search results channel");
-                }
-                file_items = mapped;
-            },
         );
 
         if request.current_generation.load(Ordering::Relaxed) != request.generation {
             continue;
         }
 
+        for id in file_ids {
+            let Some(row) = request.snapshot.row(id) else {
+                continue;
+            };
+            let path = request
+                .snapshot
+                .path(id)
+                .unwrap_or_else(|| row.name().to_owned());
+            let mut item = file_item(&path, row.name(), row.flags().is_directory());
+            item.score *= request.frecency.boost(&item.id.0);
+            items.push(item);
+        }
+
         let mut merged = items;
-        merged.extend(file_items);
-        merged.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        merged.sort_by(|a, b| b.score.total_cmp(&a.score));
         merged.truncate(MAX_RESULTS);
         if tx
             .send(SearchResponse {
@@ -311,16 +275,15 @@ fn run_search_worker(rx: mpsc::Receiver<SearchRequest>, tx: mpsc::Sender<SearchR
     }
 }
 
-fn file_item(entry: &FileEntry) -> Item {
-    let path = entry.path.clone();
+fn file_item(path: &str, name: &str, is_dir: bool) -> Item {
     Item {
         id: ItemId(format!("file:{path}")),
-        title: entry.name.clone(),
-        subtitle: Some(path.clone()),
-        score: 10.0,
+        title: name.to_owned(),
+        subtitle: Some(path.to_owned()),
+        score: if is_dir { 8.0 } else { 10.0 },
         actions: vec![
-            Action::Open(path.clone()),
-            Action::RevealInFolder(std::path::PathBuf::from(&path)),
+            Action::Open(path.to_owned()),
+            Action::RevealInFolder(std::path::PathBuf::from(path)),
         ],
     }
 }

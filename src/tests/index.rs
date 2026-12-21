@@ -171,6 +171,9 @@ fn walker_indexes_a_real_directory_end_to_end() {
     let path = snapshot.path(file.id()).expect("path resolves");
     assert!(path.ends_with("sub\\hello.txt"), "unexpected path: {path}");
 
+    let hits = crate::search::search_snapshot(&snapshot, "hello", 8, None);
+    assert!(!hits.is_empty());
+
     std::fs::remove_dir_all(&dir).expect("clean temp dir");
 }
 

@@ -1,40 +1,44 @@
+use std::sync::Arc;
+
 use super::*;
+use crate::index::{RowFlags, SegmentBuilder};
 
-fn entry(name: &str, path: &str) -> FileEntry {
-    FileEntry {
-        name: name.to_owned(),
-        name_lower: name.to_lowercase(),
-        path: path.to_owned(),
+fn snapshot(rows: &[(&str, bool)]) -> Snapshot {
+    let mut builder = SegmentBuilder::new();
+    for (position, (name, priority)) in rows.iter().enumerate() {
+        builder.push(
+            (position + 1) as RowId,
+            0,
+            RowFlags::default().with_priority(*priority),
+            name,
+            &name.to_lowercase(),
+        );
     }
+    let mut snapshot = Snapshot::default();
+    snapshot.push(Arc::new(builder.finish()));
+    snapshot
 }
 
 #[test]
-fn search_matches_names_case_insensitively_and_prioritizes() {
-    let priority = vec![entry("Steam.exe", "C:\\Steam\\Steam.exe")];
-    let regular = vec![
-        entry("steam_api64.dll", "D:\\Game\\steam_api64.dll"),
-        entry("video.mp4", "C:\\Users\\me\\Videos\\video.mp4"),
-    ];
+fn ranks_priority_then_prefix_then_substring() {
+    let index = snapshot(&[
+        ("video.mp4", false),
+        ("steam_api64.dll", false),
+        ("Steam.exe", false),
+        ("Steam Notes.txt", true),
+    ]);
 
-    let results = search(&priority, &regular, "STEAM", 2);
-    let names = results
-        .iter()
-        .map(|entry| entry.name.as_str())
+    let ids = search_snapshot(&index, "STEAM", 3, None);
+    let names = ids
+        .into_iter()
+        .filter_map(|id| index.row(id).map(|row| row.name().to_owned()))
         .collect::<Vec<_>>();
-    assert_eq!(names, ["Steam.exe", "steam_api64.dll"]);
+    assert_eq!(names, ["Steam Notes.txt", "Steam.exe", "steam_api64.dll"]);
 }
 
-#[cfg(windows)]
 #[test]
-fn gitignore_rules_ignore_matching_paths() {
-    let mut builder = ignore::gitignore::GitignoreBuilder::new("C:\\repo");
-    builder.add_line(None, "node_modules/").unwrap();
-    builder.add_line(None, "*.log").unwrap();
-    let mut matchers = HashMap::new();
-    matchers.insert("C:\\repo".to_owned(), builder.build().unwrap());
-
-    let rules = GitignoreRules { matchers };
-    assert!(rules.is_ignored("C:\\repo\\node_modules\\pkg\\index.js", false));
-    assert!(rules.is_ignored("C:\\repo\\debug.log", false));
-    assert!(!rules.is_ignored("C:\\repo\\src\\main.rs", false));
+fn respects_the_limit_and_ignores_empty_queries() {
+    let index = snapshot(&[("alpha.txt", false), ("beta.txt", false)]);
+    assert_eq!(search_snapshot(&index, "txt", 1, None).len(), 1);
+    assert!(search_snapshot(&index, "   ", 8, None).is_empty());
 }
