@@ -1,42 +1,139 @@
-//! Query engine over the in-memory index.
+//! Query engine over the in-memory index
 //!
-//! Stage 3 keeps this deliberately simple: one sequential scan of the
-//! snapshot with `memmem`, a small top-k buffer and a generation-based cancel
-//! token. Parallelism and multi-word queries come next.
+//! The snapshot is scanned in parallel chunks on a dedicated thread pool. Each
+//! work item keeps its own bounded top-k, and the partial heaps are merged
+//! into the final result set. Multi-word queries match every token anywhere
+//! in the name, in any order
 
+use std::collections::BinaryHeap;
+use std::ops::Range;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use memchr::memmem;
+use rayon::prelude::*;
 
-use crate::index::{RowId, Snapshot};
+use crate::index::{RowId, Segment, Snapshot};
 
-/// Scans `snapshot` and returns the best matching row ids, best first.
+/// Rows scanned between cancellation checks inside a chunk
+const CANCEL_INTERVAL: usize = 4_096;
+/// Rows per parallel work item
+const CHUNK: usize = 16_384;
+
+/// `(tier, name length, row id)`, smaller is better
+type Candidate = (u8, usize, RowId);
+
+/// Scans `snapshot` and returns the best matching row ids, best first
 pub fn search_snapshot(
     snapshot: &Snapshot,
     query: &str,
     limit: usize,
     cancel: Option<(&AtomicU64, u64)>,
 ) -> Vec<RowId> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() || limit == 0 {
+    let tokens = Tokens::new(query);
+    if tokens.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let finder = memmem::Finder::new(query.as_bytes());
-    let mut best: Vec<(u8, usize, RowId)> = Vec::with_capacity(limit);
 
-    for (position, row) in snapshot.iter().enumerate() {
-        if position % 4096 == 0
-            && let Some((generation, expected)) = cancel
-            && generation.load(Ordering::Relaxed) != expected
+    let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(limit + 1);
+    match pool() {
+        Some(pool) => {
+            let work = work_items(snapshot);
+            let partials = pool.install(|| {
+                work.par_iter()
+                    .map(|&(segment, start, end)| {
+                        scan_range(segment, start..end, &tokens, cancel, limit)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for partial in partials {
+                merge(&mut best, partial, limit);
+            }
+        }
+        None => {
+            for segment in snapshot.segments() {
+                merge(
+                    &mut best,
+                    scan_range(segment, 0..segment.len(), &tokens, cancel, limit),
+                    limit,
+                );
+            }
+        }
+    }
+
+    let mut results = best.into_vec();
+    results.sort_unstable();
+    results.into_iter().map(|(_, _, id)| id).collect()
+}
+
+/// Dedicated pool: every core but one, with a floor of two threads
+fn pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(4);
+        let threads = cores.saturating_sub(1).max(2);
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|worker| format!("discover-search-{worker}"))
+            .build()
         {
+            Ok(pool) => Some(pool),
+            Err(err) => {
+                tracing::error!(%err, "failed to create the search thread pool; scanning inline");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+fn work_items(snapshot: &Snapshot) -> Vec<(&Segment, usize, usize)> {
+    let mut items = Vec::new();
+    for segment in snapshot.segments() {
+        let mut start = 0;
+        while start < segment.len() {
+            let end = (start + CHUNK).min(segment.len());
+            items.push((segment.as_ref(), start, end));
+            start = end;
+        }
+    }
+    items
+}
+
+/// Top-k for one chunk of a segment
+fn scan_range(
+    segment: &Segment,
+    range: Range<usize>,
+    tokens: &Tokens,
+    cancel: Option<(&AtomicU64, u64)>,
+    limit: usize,
+) -> Vec<Candidate> {
+    if is_cancelled(cancel) {
+        return Vec::new();
+    }
+    let anchor = memmem::Finder::new(tokens.anchor().as_bytes());
+    let rest = &tokens.ordered()[1..];
+    let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(limit + 1);
+
+    for local in range {
+        if (local % CANCEL_INTERVAL) == 0 && is_cancelled(cancel) {
             break;
         }
-
+        let row = segment.row_at(local);
         let name = row.name_lower();
-        let Some(offset) = finder.find(name.as_bytes()) else {
+        let Some(offset) = anchor.find(name.as_bytes()) else {
             continue;
         };
-        // Priority rows (user documents) win, then prefix matches, then the rest.
+        if !rest
+            .iter()
+            .all(|token| memmem::find(name.as_bytes(), token.as_bytes()).is_some())
+        {
+            continue;
+        }
+
+        // Priority rows (user documents) win, then prefix matches, then the rest
         let tier = if row.flags().is_priority() {
             0
         } else if offset == 0 {
@@ -44,26 +141,58 @@ pub fn search_snapshot(
         } else {
             2
         };
-        let candidate = (tier, name.len(), row.id());
-
-        if best.len() < limit {
-            best.push(candidate);
-            continue;
-        }
-        let Some((worst, _)) = best
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, entry)| (entry.0, entry.1, entry.2))
-        else {
-            continue;
-        };
-        if candidate < best[worst] {
-            best[worst] = candidate;
+        best.push((tier, name.len(), row.id()));
+        if best.len() > limit {
+            best.pop();
         }
     }
 
-    best.sort_by_key(|entry| (entry.0, entry.1, entry.2));
-    best.into_iter().map(|(_, _, id)| id).collect()
+    best.into_vec()
+}
+
+fn merge(best: &mut BinaryHeap<Candidate>, partial: Vec<Candidate>, limit: usize) {
+    for candidate in partial {
+        best.push(candidate);
+        if best.len() > limit {
+            best.pop();
+        }
+    }
+}
+
+fn is_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
+    let Some((generation, expected)) = cancel else {
+        return false;
+    };
+    generation.load(Ordering::Relaxed) != expected
+}
+
+/// Query tokens ordered longest first
+///
+/// The longest token is the best available proxy for the rarest one, so it is
+/// used as the anchor that rejects most rows with a single `memmem` search
+struct Tokens {
+    ordered: Vec<String>,
+}
+
+impl Tokens {
+    fn new(query: &str) -> Self {
+        let mut ordered: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        ordered.sort_by_key(|token| std::cmp::Reverse(token.len()));
+        ordered.dedup();
+        Self { ordered }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ordered.is_empty()
+    }
+
+    fn anchor(&self) -> &str {
+        &self.ordered[0]
+    }
+
+    fn ordered(&self) -> &[String] {
+        &self.ordered
+    }
 }
 
 #[cfg(test)]
