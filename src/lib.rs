@@ -18,3 +18,4 @@ mod providers;
 mod rules;
 mod theme;
 mod ui;
+mod watcher;

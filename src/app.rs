@@ -12,7 +12,6 @@ use gpui_kit::{
 
 use std::sync::Arc;
 
-use crate::config::Config;
 use crate::error::AppError;
 use crate::layout::{ROW_HEIGHT, WINDOW_WIDTH};
 use crate::ui::launcher::Launcher;
@@ -22,6 +21,7 @@ use crate::ui::launcher::Launcher;
 enum LauncherSignal {
     Toggle,
     Show,
+    ConfigChanged,
     OpenConfig,
     OpenData,
     ViewLogs,
@@ -45,19 +45,19 @@ pub fn run() {
         tracing::error!("{problem}");
         show_message(problem);
     }
-    let config = Arc::new(loaded.config);
+    let config = crate::config::shared(loaded.config);
 
-    let hotkey = match config.hotkey.show.parse::<HotKey>() {
+    let hotkey = match config.load().hotkey.show.parse::<HotKey>() {
         Ok(hotkey) => hotkey,
         Err(err) => {
             tracing::error!(
                 %err,
-                hotkey = %config.hotkey.show,
+                hotkey = %config.load().hotkey.show,
                 "invalid hotkey; using Ctrl+Space"
             );
             show_message(&format!(
                 "Invalid hotkey \"{}\": {err}. Using Ctrl+Space.",
-                config.hotkey.show
+                config.load().hotkey.show
             ));
             HotKey::new(Some(Modifiers::CONTROL), Code::Space)
         }
@@ -65,7 +65,46 @@ pub fn run() {
 
     let (signals, incoming) = async_channel::bounded(8);
 
-    spawn_hotkey_listener(hotkey, signals.clone());
+    let thread_id = Arc::new(std::sync::OnceLock::new());
+    let (hotkey_updates, hotkey_requests) = async_channel::bounded(4);
+    let hotkey_updater = HotkeyUpdater {
+        thread_id: Arc::clone(&thread_id),
+        updates: hotkey_updates,
+    };
+    spawn_hotkey_listener(hotkey, signals.clone(), hotkey_requests, thread_id);
+
+    // Reload config.json live: theme and search settings apply immediately,
+    // an index change rebuilds the index and a hotkey change re-registers it
+    if let Some(path) = crate::config::config_path() {
+        let watched = Arc::clone(&config);
+        let watcher_signals = signals.clone();
+        let watcher_hotkeys = hotkey_updater.clone();
+        crate::watcher::spawn(path, move || {
+            let loaded = crate::config::load();
+            if let Some(problem) = &loaded.problem {
+                tracing::error!("{problem}");
+                return;
+            }
+            let previous = watched.load_full();
+            if previous.as_ref() == &loaded.config {
+                return;
+            }
+            let hotkey_changed = previous.hotkey != loaded.config.hotkey;
+            watched.store(Arc::new(loaded.config));
+            if hotkey_changed {
+                match watched.load().hotkey.show.parse::<HotKey>() {
+                    Ok(hotkey) => watcher_hotkeys.send(hotkey),
+                    Err(err) => tracing::error!(%err, "invalid hotkey in the reloaded config"),
+                }
+            }
+            if watcher_signals
+                .try_send(LauncherSignal::ConfigChanged)
+                .is_err()
+            {
+                tracing::debug!("launcher is not accepting config updates");
+            }
+        });
+    }
 
     let show_signals = signals.clone();
     instance.spawn_show_waiter(move || {
@@ -98,7 +137,7 @@ pub fn run() {
         init(cx);
 
         let opening = open_launcher_window(cx, Arc::clone(&config));
-        spawn_toggle_listener(cx, opening, incoming);
+        spawn_toggle_listener(cx, opening, incoming, config);
     });
 }
 
@@ -125,7 +164,49 @@ fn show_message(text: &str) {
     tracing::error!("{text}");
 }
 
-fn spawn_hotkey_listener(hotkey: HotKey, signals: async_channel::Sender<LauncherSignal>) {
+/// `WM_APP + 2`: posted to the hotkey thread when a new hotkey is queued
+#[cfg(target_os = "windows")]
+const WM_RELOAD_HOTKEY: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 2;
+
+/// Hands new hotkeys to the message-loop thread
+#[derive(Clone)]
+struct HotkeyUpdater {
+    thread_id: Arc<std::sync::OnceLock<u32>>,
+    updates: async_channel::Sender<HotKey>,
+}
+
+impl HotkeyUpdater {
+    fn send(&self, hotkey: HotKey) {
+        if self.updates.try_send(hotkey).is_err() {
+            tracing::debug!("hotkey thread is not accepting updates");
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+
+            let Some(&thread_id) = self.thread_id.get() else {
+                return;
+            };
+            // SAFETY: posts a message to a thread queue; no pointers are involved
+            if unsafe { PostThreadMessageW(thread_id, WM_RELOAD_HOTKEY, 0, 0) } == 0 {
+                tracing::warn!(
+                    error = %std::io::Error::last_os_error(),
+                    "failed to wake the hotkey thread"
+                );
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = &self.thread_id;
+    }
+}
+
+fn spawn_hotkey_listener(
+    hotkey: HotKey,
+    signals: async_channel::Sender<LauncherSignal>,
+    updates: async_channel::Receiver<HotKey>,
+    thread_id: Arc<std::sync::OnceLock<u32>>,
+) {
     std::thread::spawn(move || {
         let manager = match GlobalHotKeyManager::new() {
             Ok(manager) => manager,
@@ -141,6 +222,16 @@ fn spawn_hotkey_listener(hotkey: HotKey, signals: async_channel::Sender<Launcher
             tracing::error!(%err, "failed to register the configured hotkey");
             return;
         }
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+            // SAFETY: returns the calling thread id; no pointers are involved
+            let _ = thread_id.set(unsafe { GetCurrentThreadId() });
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = &thread_id;
 
         GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
             if event.state != HotKeyState::Pressed {
@@ -158,12 +249,16 @@ fn spawn_hotkey_listener(hotkey: HotKey, signals: async_channel::Sender<Launcher
 
         // RegisterHotKey delivers WM_HOTKEY to this thread's queue, so a
         // blocking message loop is enough - no polling
-        run_message_loop();
+        run_message_loop(manager, hotkey, updates);
     });
 }
 
 #[cfg(target_os = "windows")]
-fn run_message_loop() {
+fn run_message_loop(
+    manager: GlobalHotKeyManager,
+    mut hotkey: HotKey,
+    updates: async_channel::Receiver<HotKey>,
+) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetMessageW, MSG, TranslateMessage,
     };
@@ -183,6 +278,26 @@ fn run_message_loop() {
         if result == 0 {
             break;
         }
+        if msg.hwnd.is_null() && msg.message == WM_RELOAD_HOTKEY {
+            while let Ok(next) = updates.try_recv() {
+                if next == hotkey {
+                    continue;
+                }
+                if let Err(err) = manager.unregister(hotkey) {
+                    tracing::warn!(%err, "failed to unregister the old hotkey");
+                }
+                match manager.register(next) {
+                    Ok(()) => hotkey = next,
+                    Err(err) => {
+                        tracing::error!(%err, "failed to register the new hotkey");
+                        if let Err(err) = manager.register(hotkey) {
+                            tracing::error!(%err, "failed to restore the old hotkey");
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         // SAFETY: msg was filled by GetMessageW
         unsafe {
             TranslateMessage(&msg);
@@ -192,11 +307,16 @@ fn run_message_loop() {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn run_message_loop() {}
+fn run_message_loop(
+    _manager: GlobalHotKeyManager,
+    _hotkey: HotKey,
+    _updates: async_channel::Receiver<HotKey>,
+) {
+}
 
 fn open_launcher_window(
     cx: &mut App,
-    config: Arc<Config>,
+    config: crate::config::Shared,
 ) -> Task<Result<(AnyWindowHandle, Entity<Launcher>)>> {
     let window_size = size(px(WINDOW_WIDTH), px(ROW_HEIGHT));
 
@@ -218,7 +338,7 @@ fn open_launcher_window(
             #[cfg(target_os = "windows")]
             make_tool_window(window);
 
-            let preference = config.ui.theme;
+            let preference = config.load().ui.theme;
             crate::theme::apply(window, cx, preference);
             window
                 .observe_window_appearance(move |window, cx| {
@@ -235,6 +355,7 @@ fn spawn_toggle_listener(
     cx: &mut App,
     opening: Task<Result<(AnyWindowHandle, Entity<Launcher>)>>,
     rx: async_channel::Receiver<LauncherSignal>,
+    config: crate::config::Shared,
 ) {
     cx.spawn(async move |cx| {
         let (window_handle, launcher) = match opening.await {
@@ -259,6 +380,17 @@ fn spawn_toggle_listener(
                 }
                 LauncherSignal::Show => {
                     cx.update(|cx| set_launcher_visible(cx, window_handle, &launcher, true));
+                }
+                LauncherSignal::ConfigChanged => {
+                    cx.update(|cx| {
+                        if let Err(err) = window_handle.update(cx, |_, window, cx| {
+                            let preference = config.load().ui.theme;
+                            crate::theme::apply(window, cx, preference);
+                            launcher.update(cx, |launcher, cx| launcher.on_config_changed(cx));
+                        }) {
+                            tracing::error!(?err, "failed to apply the reloaded config");
+                        }
+                    });
                 }
                 LauncherSignal::OpenConfig => match crate::config::config_path() {
                     Some(path) => crate::ui::launcher::open_path(&path.to_string_lossy()),

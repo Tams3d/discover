@@ -5,10 +5,20 @@
 //! reported to the caller instead of panicking
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
 use crate::rules::RulesConfig;
+
+/// Configuration shared across threads and swappable at runtime
+pub type Shared = Arc<ArcSwap<Config>>;
+
+/// Wraps a configuration for sharing
+pub fn shared(config: Config) -> Shared {
+    Arc::new(ArcSwap::from_pointee(config))
+}
 
 /// Application configuration
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

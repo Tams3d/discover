@@ -8,7 +8,6 @@ use gpui_kit::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::config::Config;
 use crate::error::AppError;
 use crate::index::{self, Index, Snapshot};
 use crate::layout::{RESULT_HEIGHT, ROW_HEIGHT, VISIBLE_RESULTS, WINDOW_WIDTH};
@@ -38,7 +37,9 @@ pub struct Launcher {
     scroll_handle: ScrollHandle,
     search_generation: Arc<AtomicU64>,
     window_handle: AnyWindowHandle,
-    config: Arc<Config>,
+    config: crate::config::Shared,
+    /// Rules hash of the last applied configuration
+    last_rules_hash: u64,
 }
 
 impl std::fmt::Debug for Launcher {
@@ -52,7 +53,8 @@ impl std::fmt::Debug for Launcher {
 }
 
 impl Launcher {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, config: Arc<Config>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, config: crate::config::Shared) -> Self {
+        let last_rules_hash = config.load().settings_hash();
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search apps and files..."));
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -141,7 +143,18 @@ impl Launcher {
             search_generation: Arc::new(AtomicU64::new(0)),
             window_handle: window.window_handle(),
             config,
+            last_rules_hash,
         }
+    }
+
+    /// Applies a reloaded configuration to the running launcher
+    pub(crate) fn on_config_changed(&mut self, cx: &mut Context<Self>) {
+        let hash = self.config.load().settings_hash();
+        if hash != self.last_rules_hash {
+            self.last_rules_hash = hash;
+            self.index.request_rescan();
+        }
+        self.schedule_search(cx);
     }
 
     pub fn set_visible(&mut self, visible: bool) {
@@ -299,8 +312,9 @@ impl Launcher {
         let apps = Arc::clone(&self.apps);
         let frecency = Arc::clone(&self.frecency);
         let window_handle = self.window_handle;
-        let debounce = std::time::Duration::from_millis(self.config.search.debounce_ms);
-        let limit = self.config.search.max_results;
+        let search = self.config.load().search.clone();
+        let debounce = std::time::Duration::from_millis(search.debounce_ms);
+        let limit = search.max_results;
 
         self.search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(debounce).await;

@@ -16,6 +16,7 @@ gpui-kit = "1.0.0"
 ignore = "0.4"
 memchr = "2"
 mimalloc = "0.1"
+notify = "9"
 rayon = "1"
 raw-window-handle = "0.6.2"
 serde = { version = "1", features = ["derive"] }
