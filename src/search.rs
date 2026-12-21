@@ -122,13 +122,13 @@ fn scan_range(
             break;
         }
         let row = segment.row_at(local);
-        let name = row.name_lower();
-        let Some(offset) = anchor.find(name.as_bytes()) else {
+        let name = row.name_lower_bytes();
+        let Some(offset) = anchor.find(name) else {
             continue;
         };
         if !rest
             .iter()
-            .all(|token| memmem::find(name.as_bytes(), token.as_bytes()).is_some())
+            .all(|token| memmem::find(name, token.as_bytes()).is_some())
         {
             continue;
         }

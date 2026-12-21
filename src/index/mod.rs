@@ -236,7 +236,11 @@ fn lowercase_arena(names: &[u8], name_offsets: &[u32]) -> (Vec<u8>, Vec<u32>) {
                 let end = name_offsets[row + 1] as usize;
                 // Names are written from `&str`, so the arena is valid UTF-8
                 let name = std::str::from_utf8(&names[start..end]).unwrap_or_default();
-                bytes.extend_from_slice(name.to_lowercase().as_bytes());
+                if name.is_ascii() {
+                    bytes.extend(name.bytes().map(|byte| byte.to_ascii_lowercase()));
+                } else {
+                    bytes.extend_from_slice(name.to_lowercase().as_bytes());
+                }
             }
             (bytes, offsets)
         })
@@ -288,11 +292,16 @@ impl<'a> RowRef<'a> {
 
     /// Lowercase file name used for matching
     pub fn name_lower(self) -> &'a str {
+        // Lowercased names are written from `&str`, so the arena is valid UTF-8
+        std::str::from_utf8(self.name_lower_bytes()).unwrap_or_default()
+    }
+
+    /// Lowercase name bytes, skipping the UTF-8 validation of the hot scan
+    pub fn name_lower_bytes(self) -> &'a [u8] {
         let offsets = &self.segment.lower_offsets;
         let start = offsets[self.local] as usize;
         let end = offsets[self.local + 1] as usize;
-        // Lowercased names are written from `&str`, so the arena is valid UTF-8
-        std::str::from_utf8(&self.segment.names_lower[start..end]).unwrap_or_default()
+        &self.segment.names_lower[start..end]
     }
 }
 
