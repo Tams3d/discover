@@ -93,6 +93,23 @@ fn rejects_bit_flip() {
 }
 
 #[test]
+fn rejects_absurd_segment_counts() {
+    let path = save_sample("segments.bin");
+    let mut bytes = std::fs::read(&path).expect("read cache");
+    // magic + version + rules hash + journal id + next usn
+    let count_offset = MAGIC.len() + 1 + 8 + 8 + 8;
+    bytes[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let len = bytes.len();
+    let crc = crc32fast::hash(&bytes[..len - 4]);
+    bytes[len - 4..].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&path, bytes).expect("write cache");
+
+    let err = load_from(&path, 42).expect_err("absurd count must fail");
+    assert!(format!("{err}").contains("segments"));
+    std::fs::remove_file(path).expect("clean temp file");
+}
+
+#[test]
 fn rejects_wrong_version_with_a_valid_checksum() {
     let path = save_sample("version.bin");
     let mut bytes = std::fs::read(&path).expect("read cache");

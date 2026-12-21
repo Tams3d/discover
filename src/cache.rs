@@ -15,6 +15,10 @@ const MAGIC: &[u8; 8] = b"DSCVCH5\0";
 const VERSION: u8 = 1;
 const CACHE_FILE_NAME: &str = "index-cache-v5.bin";
 
+/// Hard caps applied to the untrusted cache file
+const MAX_SEGMENTS: usize = 100_000;
+const MAX_ROWS_PER_SEGMENT: usize = 50_000_000;
+
 /// Where the USN journal of a volume stood when the cache was written
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct JournalState {
@@ -115,10 +119,17 @@ fn load_from(path: &Path, rules_hash: u64) -> Result<Option<(Snapshot, JournalSt
     let segment_count = reader
         .u32()
         .ok_or(CoreError::InvalidCache("missing segment count"))? as usize;
+    if segment_count > MAX_SEGMENTS {
+        return Err(CoreError::InvalidCache("too many segments"));
+    }
 
     let mut parts = Vec::with_capacity(segment_count.min(payload.len() / 16));
     for _ in 0..segment_count {
         parts.push(read_segment(&mut reader).ok_or(CoreError::InvalidCache("truncated segment"))?);
+    }
+
+    if reader.offset != payload.len() {
+        return Err(CoreError::InvalidCache("trailing data"));
     }
 
     let mut snapshot = Snapshot::default();
@@ -187,6 +198,9 @@ fn write_segment(out: &mut Vec<u8>, segment: &Segment) {
 
 fn read_segment(reader: &mut Reader<'_>) -> Option<SegmentParts> {
     let count = reader.u32()? as usize;
+    if count > MAX_ROWS_PER_SEGMENT {
+        return None;
+    }
     let keys = read_u64_vec(reader, count)?;
     // Keys are binary-searched at query time, so the order is a hard requirement
     if keys.windows(2).any(|pair| pair[0] >= pair[1]) {

@@ -2,6 +2,12 @@
 
 Discover is a fast rust based application launcher made with GPUI
 
+## Privacy
+
+Discover runs entirely on your machine. It has no network features and sends
+no telemetry. Everything it stores (index cache, launch history, logs) stays
+under `%LOCALAPPDATA%\discover`.
+
 ## Shortcuts
 
 - `Ctrl + Space` - show or hide the launcher
