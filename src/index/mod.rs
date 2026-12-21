@@ -12,7 +12,7 @@ pub mod mft_win;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -20,7 +20,8 @@ use arc_swap::ArcSwap;
 use rayon::prelude::*;
 
 use crate::cache::{self, JournalState};
-use crate::rules::{Rules, RulesConfig};
+use crate::config::Config;
+use crate::rules::Rules;
 
 /// A globally unique row id. Zero means "no parent"
 pub type RowId = u64;
@@ -522,6 +523,15 @@ impl Snapshot {
         Some(parts.join("\\"))
     }
 
+    /// Number of stored rows, without resolving deltas
+    pub fn row_count(&self) -> usize {
+        self.base
+            .iter()
+            .chain(self.deltas.iter())
+            .map(|segment| segment.len())
+            .sum()
+    }
+
     /// Largest row id across every segment
     pub fn max_key(&self) -> Option<RowId> {
         self.base
@@ -609,6 +619,7 @@ pub struct Index {
     current: ArcSwap<Snapshot>,
     ids: RowIds,
     generation: AtomicU64,
+    indexing: AtomicBool,
     notify: (async_channel::Sender<()>, async_channel::Receiver<()>),
 }
 
@@ -626,8 +637,20 @@ impl Index {
             current: ArcSwap::from_pointee(Snapshot::default()),
             ids: RowIds::new(),
             generation: AtomicU64::new(0),
+            indexing: AtomicBool::new(true),
             notify: (notify, updates),
         }
+    }
+
+    /// True while the initial scan is still running
+    pub fn is_indexing(&self) -> bool {
+        self.indexing.load(Ordering::Acquire)
+    }
+
+    /// Updates the indexing flag and notifies subscribers
+    pub fn set_indexing(&self, indexing: bool) {
+        self.indexing.store(indexing, Ordering::Release);
+        self.ping();
     }
 
     /// Receives one ping whenever the index changes
@@ -721,19 +744,19 @@ impl Index {
 }
 
 /// Starts the background indexer and returns immediately
-pub fn spawn_indexer(index: Arc<Index>) {
-    std::thread::spawn(move || run_indexer(index));
+pub fn spawn_indexer(index: Arc<Index>, config: Arc<Config>) {
+    std::thread::spawn(move || run_indexer(index, config));
 }
 
-fn run_indexer(index: Arc<Index>) {
-    let rules = match Rules::new(RulesConfig::default()) {
+fn run_indexer(index: Arc<Index>, config: Arc<Config>) {
+    let rules = match Rules::new(config.index.clone()) {
         Ok(rules) => rules,
         Err(err) => {
             tracing::error!(%err, "invalid exclusion rules; indexing without exclusions");
             Rules::empty()
         }
     };
-    let rules_hash = rules.settings_hash();
+    let rules_hash = config.settings_hash();
     let journal = match cache::load(rules_hash) {
         Ok(Some((snapshot, journal))) => {
             if let Some(max) = snapshot.max_key() {
@@ -754,6 +777,7 @@ fn run_indexer(index: Arc<Index>) {
     let mut scan_roots = roots::discover_roots();
     if scan_roots.is_empty() {
         tracing::warn!("no volumes or directories to index");
+        index.set_indexing(false);
         return;
     }
     scan_roots.sort_by_key(|root| u8::from(!root.priority));
@@ -804,6 +828,7 @@ fn run_indexer(index: Arc<Index>) {
     if let Err(err) = cache::save(&index.load_full(), rules_hash, journal) {
         tracing::warn!(%err, "failed to save the index cache");
     }
+    index.set_indexing(false);
     spawn_cache_writer(Arc::clone(&index), rules_hash, journal);
 }
 

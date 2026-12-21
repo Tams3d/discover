@@ -52,7 +52,6 @@ impl Provider for AppProvider {
             });
         }
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
-        out.truncate(crate::config::MAX_RESULTS);
         out
     }
 }

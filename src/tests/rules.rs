@@ -131,11 +131,10 @@ fn project_directories_are_conditional_on_a_sibling_manifest() {
 
 #[test]
 fn settings_hash_is_stable_and_sensitive() {
-    let baseline = rules().settings_hash();
-    assert_eq!(baseline, rules().settings_hash());
+    let baseline = rules_hash(&RulesConfig::default());
+    assert_eq!(baseline, rules_hash(&RulesConfig::default()));
 
     let mut config = RulesConfig::default();
     config.exclude_names.push("custom.bin".to_owned());
-    let changed = Rules::new(config).expect("rules build").settings_hash();
-    assert_ne!(baseline, changed);
+    assert_ne!(baseline, rules_hash(&config));
 }

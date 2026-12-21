@@ -1,6 +1,6 @@
 use super::*;
 use crate::index::build::{RawRow, build_segment};
-use crate::rules::Attributes;
+use crate::rules::{Attributes, RulesConfig};
 
 fn rules() -> Rules {
     Rules::new(RulesConfig::default()).expect("default rules build")

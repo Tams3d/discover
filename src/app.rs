@@ -1,6 +1,5 @@
 //! Window, hotkey and visibility management for the launcher
 
-use crate::config::{ROW_HEIGHT, WINDOW_WIDTH};
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
@@ -11,7 +10,11 @@ use gpui_kit::{
     WindowKind, WindowOptions, application, assets, init, open_window, point, px, size,
 };
 
+use std::sync::Arc;
+
+use crate::config::Config;
 use crate::error::AppError;
+use crate::layout::{ROW_HEIGHT, WINDOW_WIDTH};
 use crate::ui::launcher::Launcher;
 
 /// Events that drive the launcher window
@@ -19,6 +22,7 @@ use crate::ui::launcher::Launcher;
 enum LauncherSignal {
     Toggle,
     Show,
+    OpenConfig,
     OpenData,
     ViewLogs,
     ClearCache,
@@ -35,9 +39,32 @@ pub fn run() {
     };
     crate::autostart::ensure_enabled();
 
+    let loaded = crate::config::load();
+    if let Some(problem) = &loaded.problem {
+        tracing::error!("{problem}");
+        show_message(problem);
+    }
+    let config = Arc::new(loaded.config);
+
+    let hotkey = match config.hotkey.show.parse::<HotKey>() {
+        Ok(hotkey) => hotkey,
+        Err(err) => {
+            tracing::error!(
+                %err,
+                hotkey = %config.hotkey.show,
+                "invalid hotkey; using Ctrl+Space"
+            );
+            show_message(&format!(
+                "Invalid hotkey \"{}\": {err}. Using Ctrl+Space.",
+                config.hotkey.show
+            ));
+            HotKey::new(Some(Modifiers::CONTROL), Code::Space)
+        }
+    };
+
     let (signals, incoming) = async_channel::bounded(8);
 
-    spawn_hotkey_listener(signals.clone());
+    spawn_hotkey_listener(hotkey, signals.clone());
 
     let show_signals = signals.clone();
     instance.spawn_show_waiter(move || {
@@ -51,6 +78,7 @@ pub fn run() {
         while let Ok(command) = tray_rx.recv_blocking() {
             let signal = match command {
                 crate::tray::TrayCommand::Show => LauncherSignal::Show,
+                crate::tray::TrayCommand::OpenConfig => LauncherSignal::OpenConfig,
                 crate::tray::TrayCommand::OpenData => LauncherSignal::OpenData,
                 crate::tray::TrayCommand::ViewLogs => LauncherSignal::ViewLogs,
                 crate::tray::TrayCommand::ClearCache => LauncherSignal::ClearCache,
@@ -67,12 +95,35 @@ pub fn run() {
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
 
-        let opening = open_launcher_window(cx);
+        let opening = open_launcher_window(cx, Arc::clone(&config));
         spawn_toggle_listener(cx, opening, incoming);
     });
 }
 
-fn spawn_hotkey_listener(signals: async_channel::Sender<LauncherSignal>) {
+/// Surfaces a startup problem to the user (a modal box on Windows)
+#[cfg(target_os = "windows")]
+fn show_message(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
+
+    let title: Vec<u16> = "Discover\0".encode_utf16().collect();
+    let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: both strings are NUL-terminated UTF-16 and a null owner is allowed
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_message(text: &str) {
+    tracing::error!("{text}");
+}
+
+fn spawn_hotkey_listener(hotkey: HotKey, signals: async_channel::Sender<LauncherSignal>) {
     std::thread::spawn(move || {
         let manager = match GlobalHotKeyManager::new() {
             Ok(manager) => manager,
@@ -83,10 +134,9 @@ fn spawn_hotkey_listener(signals: async_channel::Sender<LauncherSignal>) {
             }
         };
 
-        let hotkey = HotKey::new(Some(Modifiers::CONTROL), Code::Space);
         if let Err(err) = manager.register(hotkey) {
             let err = AppError::Hotkey(err.to_string());
-            tracing::error!(%err, "failed to register the Ctrl+Space hotkey");
+            tracing::error!(%err, "failed to register the configured hotkey");
             return;
         }
 
@@ -142,7 +192,10 @@ fn run_message_loop() {
 #[cfg(not(target_os = "windows"))]
 fn run_message_loop() {}
 
-fn open_launcher_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<Launcher>)>> {
+fn open_launcher_window(
+    cx: &mut App,
+    config: Arc<Config>,
+) -> Task<Result<(AnyWindowHandle, Entity<Launcher>)>> {
     let window_size = size(px(WINDOW_WIDTH), px(ROW_HEIGHT));
 
     open_window(
@@ -163,14 +216,15 @@ fn open_launcher_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<La
             #[cfg(target_os = "windows")]
             make_tool_window(window);
 
-            crate::theme::apply(window, cx);
+            let preference = config.ui.theme;
+            crate::theme::apply(window, cx, preference);
             window
-                .observe_window_appearance(|window, cx| {
-                    crate::theme::apply(window, cx);
+                .observe_window_appearance(move |window, cx| {
+                    crate::theme::apply(window, cx, preference);
                 })
                 .detach();
 
-            cx.new(|cx| Launcher::new(window, cx))
+            cx.new(|cx| Launcher::new(window, cx, config))
         },
     )
 }
@@ -204,6 +258,10 @@ fn spawn_toggle_listener(
                 LauncherSignal::Show => {
                     cx.update(|cx| set_launcher_visible(cx, window_handle, &launcher, true));
                 }
+                LauncherSignal::OpenConfig => match crate::config::config_path() {
+                    Some(path) => crate::ui::launcher::open_path(&path.to_string_lossy()),
+                    None => tracing::error!("no configuration path available"),
+                },
                 LauncherSignal::OpenData => open_folder(&data_directory()),
                 LauncherSignal::ViewLogs => open_folder(&crate::logging::log_directory()),
                 LauncherSignal::ClearCache => match crate::cache::clear() {

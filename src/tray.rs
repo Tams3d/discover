@@ -8,6 +8,7 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrayCommand {
     Show,
+    OpenConfig,
     OpenData,
     ViewLogs,
     ClearCache,
@@ -42,6 +43,7 @@ mod imp {
     fn menu_items() -> Vec<(&'static str, TrayCommand)> {
         let mut items = vec![
             ("Show launcher", TrayCommand::Show),
+            ("Open config file", TrayCommand::OpenConfig),
             ("Open data folder", TrayCommand::OpenData),
             ("View logs", TrayCommand::ViewLogs),
         ];

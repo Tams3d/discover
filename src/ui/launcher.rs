@@ -8,11 +8,10 @@ use gpui_kit::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::config::{
-    MAX_RESULTS, RESULT_HEIGHT, ROW_HEIGHT, SEARCH_DEBOUNCE, VISIBLE_RESULTS, WINDOW_WIDTH,
-};
+use crate::config::Config;
 use crate::error::AppError;
 use crate::index::{self, Index, Snapshot};
+use crate::layout::{RESULT_HEIGHT, ROW_HEIGHT, VISIBLE_RESULTS, WINDOW_WIDTH};
 use crate::providers::apps::AppProvider;
 use crate::providers::frecency::FrecencyStore;
 use crate::providers::{Action, Item, ItemId, Provider, Query};
@@ -24,6 +23,7 @@ pub struct Launcher {
     input: Entity<InputState>,
     index: Arc<Index>,
     index_generation: u64,
+    indexed_rows: usize,
     apps: Arc<AppProvider>,
     frecency: Arc<FrecencyStore>,
     results: Vec<Item>,
@@ -38,6 +38,7 @@ pub struct Launcher {
     scroll_handle: ScrollHandle,
     search_generation: Arc<AtomicU64>,
     window_handle: AnyWindowHandle,
+    config: Arc<Config>,
 }
 
 impl std::fmt::Debug for Launcher {
@@ -51,7 +52,7 @@ impl std::fmt::Debug for Launcher {
 }
 
 impl Launcher {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, config: Arc<Config>) -> Self {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search apps and files..."));
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -72,7 +73,7 @@ impl Launcher {
         });
 
         let index = Arc::new(Index::new());
-        index::spawn_indexer(Arc::clone(&index));
+        index::spawn_indexer(Arc::clone(&index), Arc::clone(&config));
 
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
@@ -99,6 +100,7 @@ impl Launcher {
                 };
                 this.update(cx, |this, cx| {
                     this.index_generation = this.index.generation();
+                    this.indexed_rows = this.index.load_full().row_count();
                     this.schedule_search(cx);
                 });
             }
@@ -126,6 +128,7 @@ impl Launcher {
             input,
             index,
             index_generation: 0,
+            indexed_rows: 0,
             apps,
             frecency,
             results: Vec::new(),
@@ -137,6 +140,7 @@ impl Launcher {
             scroll_handle: ScrollHandle::new(),
             search_generation: Arc::new(AtomicU64::new(0)),
             window_handle: window.window_handle(),
+            config,
         }
     }
 
@@ -267,6 +271,17 @@ impl Launcher {
         self.schedule_search(cx);
     }
 
+    /// One-line message shown when the list is empty
+    fn hint(&self) -> Option<String> {
+        if !self.results.is_empty() || self.status.is_some() {
+            return None;
+        }
+        if self.index.is_indexing() {
+            return Some(format!("Indexing {} files...", self.indexed_rows));
+        }
+        None
+    }
+
     /// Debounces and runs one search; replacing the task cancels the old one
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
         // Dropping the previous task cancels it
@@ -279,9 +294,11 @@ impl Launcher {
         let apps = Arc::clone(&self.apps);
         let frecency = Arc::clone(&self.frecency);
         let window_handle = self.window_handle;
+        let debounce = std::time::Duration::from_millis(self.config.search.debounce_ms);
+        let limit = self.config.search.max_results;
 
         self.search_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            cx.background_executor().timer(debounce).await;
             if current.load(Ordering::Relaxed) != generation {
                 return;
             }
@@ -290,7 +307,7 @@ impl Launcher {
                 Vec::new()
             } else {
                 cx.background_spawn(async move {
-                    compute_results(snapshot, query, apps, frecency, current, generation)
+                    compute_results(snapshot, query, apps, frecency, current, generation, limit)
                 })
                 .await
             };
@@ -328,7 +345,9 @@ impl Launcher {
     }
 
     fn desired_height(&self) -> f32 {
-        let rows = self.results.len().min(VISIBLE_RESULTS) + usize::from(self.status.is_some());
+        let rows = self.results.len().min(VISIBLE_RESULTS)
+            + usize::from(self.status.is_some())
+            + usize::from(self.hint().is_some());
         ROW_HEIGHT + rows as f32 * RESULT_HEIGHT
     }
 }
@@ -341,6 +360,7 @@ fn compute_results(
     frecency: Arc<FrecencyStore>,
     current: Arc<AtomicU64>,
     generation: u64,
+    limit: usize,
 ) -> Vec<Item> {
     let parsed = Query::parse(query);
     let mut items = apps.query(&parsed, &Default::default());
@@ -351,7 +371,7 @@ fn compute_results(
     let file_ids = search::search_snapshot(
         &snapshot,
         &parsed.text,
-        MAX_RESULTS,
+        limit,
         Some((current.as_ref(), generation)),
     );
     for id in file_ids {
@@ -368,7 +388,7 @@ fn compute_results(
     // The same path can be reached twice (junctions, overlapping sources)
     let mut seen = std::collections::HashSet::new();
     items.retain(|item| seen.insert(item.id.clone()));
-    items.truncate(MAX_RESULTS);
+    items.truncate(limit);
     items
 }
 
@@ -413,7 +433,7 @@ fn dispatch_action(action: &Action, cx: &mut App) {
 }
 
 #[cfg(target_os = "windows")]
-fn open_path(path: &str) {
+pub(crate) fn open_path(path: &str) {
     let path = path.to_owned();
     // ShellExecuteW may pump the shell's message loop. Doing that inside a GPUI
     // event handler re-enters the app while it is borrowed, which aborts the
@@ -505,7 +525,7 @@ fn reveal_in_folder(path: &std::path::Path) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn open_path(_path: &str) {}
+pub(crate) fn open_path(_path: &str) {}
 
 #[cfg(not(target_os = "windows"))]
 fn reveal_in_folder(_path: &std::path::Path) {}
@@ -590,6 +610,19 @@ impl Render for Launcher {
                     .whitespace_nowrap()
                     .truncate()
                     .child(status)
+            }))
+            .children(self.hint().map(|hint| {
+                div()
+                    .h(px(RESULT_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(20.))
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .truncate()
+                    .child(hint)
             }))
             .child(render_results(
                 &self.results,

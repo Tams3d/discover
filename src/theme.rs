@@ -1,5 +1,7 @@
-use gpui_kit::component::Theme;
+use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Window, rgb};
+
+use crate::config::ThemePreference;
 
 #[derive(Debug)]
 pub struct Palette {
@@ -23,8 +25,12 @@ pub const LIGHT: Palette = Palette {
     selection: 0xeceef2,
 };
 
-pub fn apply(window: &mut Window, cx: &mut App) {
-    Theme::sync_system_appearance(Some(window), cx);
+pub fn apply(window: &mut Window, cx: &mut App, preference: ThemePreference) {
+    match preference {
+        ThemePreference::System => Theme::sync_system_appearance(Some(window), cx),
+        ThemePreference::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+        ThemePreference::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+    }
     let palette = if Theme::global(cx).mode.is_dark() {
         DARK
     } else {

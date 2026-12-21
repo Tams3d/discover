@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
 
 /// Attributes of an entry that influence exclusion
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -28,7 +29,8 @@ pub enum Decision {
 }
 
 /// User-tunable exclusion rules. The defaults are the shipped policy
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RulesConfig {
     pub skip_hidden_dirs: bool,
     pub skip_system_attr: bool,
@@ -268,29 +270,6 @@ impl Rules {
         &self.config
     }
 
-    /// Stable hash of the rules, stored in the index cache header
-    pub fn settings_hash(&self) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        hash = fnv1a(&[RULES_VERSION], hash);
-        hash = fnv1a(&[u8::from(self.config.skip_hidden_dirs)], hash);
-        hash = fnv1a(&[u8::from(self.config.skip_system_attr)], hash);
-        for list in [
-            &self.config.prune_but_keep_dir_row,
-            &self.config.exclude_names,
-            &self.config.exclude_paths,
-            &self.config.exclude_globs,
-        ] {
-            let mut sorted = list.clone();
-            sorted.sort();
-            for value in sorted {
-                hash = fnv1a(value.as_bytes(), hash);
-                hash = fnv1a(&[0], hash);
-            }
-            hash = fnv1a(&[0xff], hash);
-        }
-        hash
-    }
-
     /// Decides what to do with one entry
     ///
     /// `priority` marks entries below user document folders: exclusions never
@@ -371,6 +350,29 @@ impl Rules {
         }
         false
     }
+}
+
+/// Stable hash of an exclusion configuration
+pub fn rules_hash(config: &RulesConfig) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = fnv1a(&[RULES_VERSION], hash);
+    hash = fnv1a(&[u8::from(config.skip_hidden_dirs)], hash);
+    hash = fnv1a(&[u8::from(config.skip_system_attr)], hash);
+    for list in [
+        &config.prune_but_keep_dir_row,
+        &config.exclude_names,
+        &config.exclude_paths,
+        &config.exclude_globs,
+    ] {
+        let mut sorted = list.clone();
+        sorted.sort();
+        for value in sorted {
+            hash = fnv1a(value.as_bytes(), hash);
+            hash = fnv1a(&[0], hash);
+        }
+        hash = fnv1a(&[0xff], hash);
+    }
+    hash
 }
 
 fn words<const N: usize>(values: &[&str; N]) -> Vec<String> {

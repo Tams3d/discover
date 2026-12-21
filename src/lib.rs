@@ -13,6 +13,7 @@ mod autostart;
 mod cache;
 mod config;
 mod error;
+mod layout;
 mod providers;
 mod rules;
 mod theme;
