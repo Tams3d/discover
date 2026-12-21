@@ -32,6 +32,8 @@ pub struct Launcher {
     status: Option<String>,
     /// Debounce plus search pipeline; replacing it cancels the old one
     search_task: Option<Task<()>>,
+    /// Last height applied to the window, so redundant resizes are skipped
+    last_window_height: f32,
     visible: bool,
     scroll_handle: ScrollHandle,
     search_generation: Arc<AtomicU64>,
@@ -77,7 +79,6 @@ impl Launcher {
                 this.focus_input(window, cx);
             } else {
                 // Losing focus hides the launcher, like Raycast
-                this.clear_query(window, cx);
                 this.hide(window);
             }
         })
@@ -131,6 +132,7 @@ impl Launcher {
             selected: 0,
             status: None,
             search_task: None,
+            last_window_height: ROW_HEIGHT,
             visible: false,
             scroll_handle: ScrollHandle::new(),
             search_generation: Arc::new(AtomicU64::new(0)),
@@ -213,7 +215,10 @@ impl Launcher {
         self.results.clear();
         self.selected = 0;
         self.status = None;
-        window.resize(size(px(WINDOW_WIDTH), px(ROW_HEIGHT)));
+        if (self.last_window_height - ROW_HEIGHT).abs() > f32::EPSILON {
+            self.last_window_height = ROW_HEIGHT;
+            window.resize(size(px(WINDOW_WIDTH), px(ROW_HEIGHT)));
+        }
     }
 
     fn copy_selected(&mut self, cx: &mut App) {
@@ -287,12 +292,20 @@ impl Launcher {
             let Some(this) = this.upgrade() else {
                 return;
             };
-            let height = this.update(cx, |this, cx| {
+            let resize = this.update(cx, |this, cx| {
                 if this.search_generation.load(Ordering::Relaxed) == generation {
                     this.set_results(results, cx);
                 }
-                this.desired_height()
+                let height = this.desired_height();
+                if (this.last_window_height - height).abs() <= f32::EPSILON {
+                    return None;
+                }
+                this.last_window_height = height;
+                Some(height)
             });
+            let Some(height) = resize else {
+                return;
+            };
             if let Err(err) = cx.update_window(window_handle, |_, window, _| {
                 window.resize(size(px(WINDOW_WIDTH), px(height)));
             }) {
@@ -495,7 +508,6 @@ impl Render for Launcher {
                         cx.notify();
                     }
                     "escape" => {
-                        this.clear_query(window, cx);
                         this.hide(window);
                         cx.stop_propagation();
                     }
