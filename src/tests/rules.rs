@@ -48,7 +48,7 @@ fn dot_and_hidden_directories_are_dropped() {
         rules.decide(r"C:\work\dir", "dir", true, hidden, false),
         Decision::Drop
     );
-    // Hidden files are not hidden *directories* and stay searchable.
+    // Hidden files are not hidden *directories* and stay searchable
     assert_eq!(
         rules.decide(r"C:\work\.env", ".env", false, plain(), false),
         Decision::Keep

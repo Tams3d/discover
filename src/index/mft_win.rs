@@ -1,8 +1,8 @@
-//! NTFS MFT index source.
+//! NTFS MFT index source
 //!
 //! The Win32 surface is in this file: opening the volume handle, enumerating
 //! USN records and closing the handle. Parsing is delegated to the pure
-//! [`crate::usn`] module.
+//! [`crate::usn`] module
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -22,9 +22,10 @@ use crate::index::build::{RawRow, build_segment};
 use crate::rules::{Attributes, Rules};
 use crate::usn;
 
-/// Absolute MFT record of the NTFS volume root.
+/// Absolute MFT record of the NTFS volume root
 const ROOT_RECORD: u64 = 5;
 
+/// Enumerates a volume's MFT and publishes the resulting segment
 pub fn scan_volume(
     letter: char,
     rules: &Rules,
@@ -40,7 +41,7 @@ pub fn scan_volume(
 fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
     let volume_path: Vec<u16> = format!("\\\\.\\{letter}:\0").encode_utf16().collect();
     // SAFETY: volume_path is a NUL-terminated UTF-16 string; the other pointers
-    // are null, and the access/share flags are plain constants.
+    // are null, and the access/share flags are plain constants
     let handle = unsafe {
         CreateFileW(
             volume_path.as_ptr(),
@@ -63,7 +64,7 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
     impl Drop for HandleGuard {
         fn drop(&mut self) {
             // SAFETY: the handle was returned by CreateFileW and is owned by
-            // this guard, so it is closed exactly once.
+            // this guard, so it is closed exactly once
             if unsafe { CloseHandle(self.0) } == 0 {
                 tracing::warn!(
                     error = %std::io::Error::last_os_error(),
@@ -86,7 +87,7 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
 
     loop {
         // SAFETY: the handle is valid; data is a valid input buffer and buffer
-        // is a valid output buffer for the lengths passed.
+        // is a valid output buffer for the lengths passed
         let ok = unsafe {
             DeviceIoControl(
                 handle,
@@ -103,7 +104,7 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
         if ok == 0 || bytes_returned < 8 {
             if ok == 0 {
                 let err = std::io::Error::last_os_error();
-                // ERROR_NO_MORE_FILES (18) and ERROR_HANDLE_EOF (38) are the normal end.
+                // ERROR_NO_MORE_FILES (18) and ERROR_HANDLE_EOF (38) are the normal end
                 if !matches!(err.raw_os_error(), Some(18) | Some(38)) {
                     tracing::warn!(%err, "FSCTL_ENUM_USN_DATA stopped early");
                 }

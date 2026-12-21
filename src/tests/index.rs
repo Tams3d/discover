@@ -1,8 +1,6 @@
-use std::sync::Arc;
-
 use super::*;
 use crate::index::build::{RawRow, build_segment};
-use crate::rules::{Attributes, Rules, RulesConfig};
+use crate::rules::Attributes;
 
 fn rules() -> Rules {
     Rules::new(RulesConfig::default()).expect("default rules build")
@@ -160,7 +158,7 @@ fn walker_indexes_a_real_directory_end_to_end() {
 
     let names = snapshot.iter().map(|row| row.name()).collect::<Vec<_>>();
     assert!(names.contains(&"hello.txt"));
-    // Pruned directories keep their row, their contents do not.
+    // Pruned directories keep their row, their contents do not
     assert!(names.contains(&"node_modules"));
     assert!(!names.contains(&"index.js"));
 

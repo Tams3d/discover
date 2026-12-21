@@ -145,7 +145,7 @@ proptest! {
         for _record in Records::new(&bytes) {
             count += 1;
             // Every record consumes at least the common header, so the
-            // iterator must terminate well before this bound.
+            // iterator must terminate well before this bound
             prop_assert!(count <= bytes.len() / COMMON_HEADER + 1);
         }
     }

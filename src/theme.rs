@@ -1,6 +1,7 @@
 use gpui_kit::component::Theme;
 use gpui_kit::{App, Window, rgb};
 
+#[derive(Debug)]
 pub struct Palette {
     pub background: u32,
     pub foreground: u32,

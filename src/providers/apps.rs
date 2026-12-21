@@ -9,6 +9,7 @@ struct AppEntry {
     path: String,
 }
 
+#[derive(Debug)]
 pub struct AppProvider {
     apps: Vec<AppEntry>,
 }
@@ -112,7 +113,7 @@ fn scan_apps() -> Vec<AppEntry> {
         let walker = ignore::WalkBuilder::new(root)
             .follow_links(false)
             .max_depth(Some(5))
-            // A plain directory scan: no ignore files, no hidden filtering.
+            // A plain directory scan: no ignore files, no hidden filtering
             .hidden(false)
             .ignore(false)
             .git_ignore(false)

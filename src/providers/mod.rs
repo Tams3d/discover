@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Debug)]
 pub struct Query {
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "providers only consume the trimmed text so far")]
     pub raw: String,
     pub text: String,
 }
@@ -26,6 +26,12 @@ impl Query {
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ItemId(pub String);
 
+impl std::fmt::Display for ItemId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Action {
     Open(String),
@@ -41,11 +47,11 @@ pub struct Item {
     pub actions: Vec<Action>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
 
 impl CancelToken {
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "cancellation is driven by the search generation")]
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
@@ -56,7 +62,7 @@ impl CancelToken {
 }
 
 pub trait Provider: Send + Sync {
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "the router does not need provider ids yet")]
     fn id(&self) -> &'static str;
     fn query(&self, q: &Query, cancel: &CancelToken) -> Vec<Item>;
 }

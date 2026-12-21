@@ -1,15 +1,14 @@
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle,
-    StatefulInteractiveElement, Window, div, px,
+    App, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle, Window, div, px,
 };
 
 use crate::config::RESULT_HEIGHT;
 use crate::providers::Item;
 
 /// Renders the scrollable result list. Rows are direct children of the scroll
-/// container so `ScrollHandle::scroll_to_item` can target them by index.
+/// container so `ScrollHandle::scroll_to_item` can target them by index
 pub fn render_results<V: 'static>(
     results: &[Item],
     selected: usize,

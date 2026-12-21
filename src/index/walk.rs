@@ -1,8 +1,8 @@
-//! Directory-walker index source.
+//! Directory-walker index source
 //!
 //! Rows are produced in depth-first order, so a parent always gets its row id
 //! before any child. Pruned directories keep their own row but are not
-//! descended into.
+//! descended into
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,6 +20,7 @@ struct BufferedRow {
     path: String,
 }
 
+/// Walks `path` and publishes segments into `index`
 pub fn scan_root(
     path: &Path,
     root_priority: bool,
@@ -39,7 +40,7 @@ pub fn scan_root(
         .follow_links(false)
         .hidden(false)
         // The rules engine owns exclusions; gitignore handling returns with
-        // its config switch.
+        // its config switch
         .ignore(false)
         .git_ignore(false)
         .git_global(false)
@@ -125,7 +126,7 @@ pub fn scan_root(
     }
 
     // Rows for pruned directories are buffered during the walk; their ids are
-    // allocated last so every segment keeps increasing keys.
+    // allocated last so every segment keeps increasing keys
     for row in lock(&buffered).drain(..) {
         let id = index.ids().allocate();
         let priority = root_priority || is_priority_path(&row.path, priority_prefixes);

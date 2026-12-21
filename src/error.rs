@@ -1,4 +1,4 @@
-/// Errors produced by the search and indexing engine.
+/// Errors produced by the search and indexing engine
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
     #[error("i/o error: {0}")]
@@ -9,7 +9,7 @@ pub enum CoreError {
     Mft(String),
 }
 
-/// Errors surfaced by the desktop application.
+/// Errors surfaced by the desktop application
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error("i/o error: {0}")]

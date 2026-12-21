@@ -1,3 +1,5 @@
+//! Window, hotkey and visibility management for the launcher
+
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
@@ -16,6 +18,7 @@ use crate::ui::launcher::Launcher;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(30);
 
+/// Starts the launcher application
 pub fn run() {
     crate::autostart::ensure_enabled();
     let rx = spawn_hotkey_listener();
@@ -93,7 +96,7 @@ fn open_launcher_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<La
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(window_bounds(window_size, cx))),
             titlebar: None,
-            // Background launcher: the hotkey shows the window, nothing else does.
+            // Background launcher: the hotkey shows the window, nothing else does
             show: false,
             focus: false,
             kind: WindowKind::PopUp,
@@ -215,7 +218,7 @@ fn set_window_visibility(window: &Window, visible: bool) {
     }
 }
 
-/// Places the launcher centered horizontally and 1/3 from the top of the screen
+/// Places the launcher centred horizontally and 1/3 from the top of the screen
 fn window_bounds(window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
     cx.primary_display()
         .map(|display| {

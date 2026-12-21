@@ -1,9 +1,9 @@
-//! Turns raw scan rows into an indexed segment.
+//! Turns raw scan rows into an indexed segment
 //!
 //! Raw rows may arrive in any order (the MFT enumerates records by record
 //! number, not by tree). The builder walks the tree from the roots, so
 //! exclusions, path rules and priority inheritance are decided on full paths
-//! while only parent links are kept afterwards.
+//! while only parent links are kept afterwards
 
 use std::collections::HashMap;
 
@@ -11,16 +11,18 @@ use crate::index::roots::is_priority_path;
 use crate::index::{RowFlags, RowId, RowIds, Segment, SegmentBuilder};
 use crate::rules::{Attributes, Decision, Rules};
 
-/// One entry from a scan source, before exclusions and id assignment.
+/// One entry from a scan source, before exclusions and id assignment
 #[derive(Clone, Debug)]
 pub struct RawRow {
-    /// Source-unique key (an MFT record number, or a synthetic counter).
+    /// Source-unique key (an MFT record number, or a synthetic counter)
     pub key: u64,
-    /// Parent source key. Zero (or the row's own key) marks a root.
+    /// Parent source key. Zero (or the row's own key) marks a root
     pub parent: u64,
-    /// File name, or the full path for a root row.
+    /// File name, or the full path for a root row
     pub name: String,
+    /// Whether the entry is a directory
     pub is_dir: bool,
+    /// Hidden and system attribute bits
     pub attributes: Attributes,
 }
 
@@ -41,7 +43,7 @@ enum Step {
     },
 }
 
-/// Applies the exclusion rules to `rows` and returns the resulting segment.
+/// Applies the exclusion rules to `rows` and returns the resulting segment
 pub fn build_segment(
     rules: &Rules,
     priority_prefixes: &[String],
@@ -58,7 +60,7 @@ pub fn build_segment(
         lookup.insert(row.key, position as u32);
     }
 
-    // Children in compressed sparse row form, and the roots of the forest.
+    // Children in compressed sparse row form, and the roots of the forest
     let mut offsets = vec![0u32; count + 1];
     let mut roots = Vec::new();
     for (position, row) in rows.iter().enumerate() {
@@ -68,7 +70,7 @@ pub fn build_segment(
         }
         match lookup.get(&row.parent) {
             Some(&parent) => offsets[parent as usize + 1] += 1,
-            // Orphaned record: keep it reachable as a root.
+            // Orphaned record: keep it reachable as a root
             None => roots.push(position as u32),
         }
     }
@@ -90,7 +92,7 @@ pub fn build_segment(
     }
 
     let mut rows = rows;
-    // 0 = unknown, 1 = reachable, 2 = excluded (dropped or below a pruned row).
+    // 0 = unknown, 1 = reachable, 2 = excluded (dropped or below a pruned row)
     let mut state = vec![0u8; count];
     let mut kept: Vec<Kept> = Vec::new();
     let mut path = String::new();
@@ -105,7 +107,7 @@ pub fn build_segment(
         .collect();
 
     // Every record is visited once, even when a parent cycle hides it from the
-    // roots, so nothing can loop forever.
+    // roots, so nothing can loop forever
     let mut next_unvisited = 0usize;
     'build: loop {
         let step = match stack.pop() {
@@ -118,7 +120,7 @@ pub fn build_segment(
                     break 'build;
                 }
                 // Unreachable rows below an excluded directory stay excluded;
-                // only genuine cycles are promoted to roots.
+                // only genuine cycles are promoted to roots
                 if has_excluded_ancestor(next_unvisited, &rows, &lookup, &state) {
                     state[next_unvisited] = 2;
                     continue;
@@ -210,7 +212,7 @@ pub fn build_segment(
     builder.finish()
 }
 
-/// True when a node sits below a directory whose contents were excluded.
+/// True when a node sits below a directory whose contents were excluded
 fn has_excluded_ancestor(
     node: usize,
     rows: &[RawRow],
@@ -218,7 +220,7 @@ fn has_excluded_ancestor(
     state: &[u8],
 ) -> bool {
     let mut current = node;
-    // The bound stops a corrupt parent chain.
+    // The bound stops a corrupt parent chain
     for _ in 0..=rows.len() {
         let Some(&parent) = lookup.get(&rows[current].parent) else {
             return false;

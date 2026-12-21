@@ -2,7 +2,7 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, IntoElement, KeyDownEvent, Render, ScrollHandle, Window, div, px, size,
+    App, Entity, IntoElement, KeyDownEvent, Render, ScrollHandle, Window, div, px, size,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -52,6 +52,16 @@ pub struct Launcher {
     search_generation: Arc<AtomicU64>,
 }
 
+impl std::fmt::Debug for Launcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launcher")
+            .field("visible", &self.visible)
+            .field("results", &self.results.len())
+            .field("selected", &self.selected)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Launcher {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input =
@@ -59,7 +69,7 @@ impl Launcher {
         input.update(cx, |state, cx| state.focus(window, cx));
 
         // Closing the window only hides it: Discover keeps running in the
-        // background so the global hotkey always works.
+        // background so the global hotkey always works
         let entity = cx.entity();
         window.on_window_should_close(cx, move |window, cx| {
             entity.update(cx, |launcher, _| launcher.visible = false);
@@ -214,7 +224,7 @@ impl Launcher {
         self.record_launch(&item.id);
         open_item(&item);
 
-        // Consume the query: the launcher starts fresh next time it is shown.
+        // Consume the query: the launcher starts fresh next time it is shown
         self.input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
@@ -246,7 +256,7 @@ impl Launcher {
     }
 
     fn on_query_change(&mut self, cx: &mut Context<Self>) {
-        // Cancel in-flight scans immediately; the debounced request starts the next one.
+        // Cancel in-flight scans immediately; the debounced request starts the next one
         self.search_generation.fetch_add(1, Ordering::Relaxed);
         let query = self.input.read(cx).value().as_ref().trim().to_owned();
         if query.is_empty() {
@@ -257,7 +267,7 @@ impl Launcher {
             cx.notify();
             return;
         }
-        // Debounce rapid typing; keeps UI responsive and avoids redundant scans.
+        // Debounce rapid typing; keeps UI responsive and avoids redundant scans
         self.search_due_at = Some(Instant::now() + SEARCH_DEBOUNCE);
     }
 
@@ -290,7 +300,7 @@ impl Launcher {
 
 fn run_search_worker(rx: mpsc::Receiver<SearchRequest>, tx: mpsc::Sender<SearchResponse>) {
     while let Ok(mut request) = rx.recv() {
-        // Coalesce to latest request.
+        // Coalesce to latest request
         while let Ok(newer) = rx.try_recv() {
             request = newer;
         }
@@ -373,7 +383,7 @@ fn open_path(path: &str) {
     let path = path.to_owned();
     // ShellExecuteW may pump the shell's message loop. Doing that inside a GPUI
     // event handler re-enters the app while it is borrowed, which aborts the
-    // process. Hand the call to a worker thread instead.
+    // process. Hand the call to a worker thread instead
     std::thread::spawn(move || shell_open(&path));
 }
 
@@ -386,7 +396,7 @@ fn shell_open(path: &str) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    // SAFETY: COM is initialized once on this worker thread and balanced below.
+    // SAFETY: COM is initialised once on this worker thread and balanced below
     let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
     if hr < 0 {
         tracing::warn!(hr, "failed to initialize COM before opening a path");
@@ -400,7 +410,7 @@ fn shell_open(path: &str) {
         .encode_wide()
         .chain(Some(0))
         .collect();
-    // SAFETY: all strings are NUL-terminated UTF-16 buffers that outlive the call.
+    // SAFETY: all strings are NUL-terminated UTF-16 buffers that outlive the call
     let code = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
@@ -416,9 +426,9 @@ fn shell_open(path: &str) {
         tracing::error!(%err, path, "failed to open path");
     }
 
-    // S_FALSE (1) still requires a matching CoUninitialize.
+    // S_FALSE (1) still requires a matching CoUninitialize
     if hr >= 0 {
-        // SAFETY: balances the successful CoInitializeEx above.
+        // SAFETY: balances the successful CoInitializeEx above
         unsafe { CoUninitialize() };
     }
 }
@@ -427,11 +437,13 @@ fn shell_open(path: &str) {
 fn reveal_in_folder(path: &std::path::Path) {
     use std::os::windows::process::CommandExt;
 
+    // Absolute path: never resolve Explorer through PATH (binary planting)
+    let explorer = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("explorer.exe");
     let arg = format!("/select,\"{}\"", path.display());
-    if let Err(err) = std::process::Command::new("explorer.exe")
-        .raw_arg(arg)
-        .spawn()
-    {
+    if let Err(err) = std::process::Command::new(explorer).raw_arg(arg).spawn() {
         tracing::error!(%err, path = %path.display(), "failed to reveal path in Explorer");
     }
 }
@@ -458,7 +470,7 @@ impl Render for Launcher {
             .flex_col()
             .bg(theme.background)
             // Captured before the focused input sees the key, so arrows and
-            // enter drive the selection instead of the text cursor.
+            // enter drive the selection instead of the text cursor
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let control = event.keystroke.modifiers.control;
                 match event.keystroke.key.as_str() {

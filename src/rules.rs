@@ -1,33 +1,33 @@
-//! Exclusion rules shared by every index source.
+//! Exclusion rules shared by every index source
 //!
 //! Rules are matched by name at any depth unless they are full paths. Heavy
 //! directories are pruned but keep their own row, so searching for
-//! `node_modules` still finds the folder.
+//! `node_modules` still finds the folder
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
-/// Attributes of an entry that influence exclusion.
+/// Attributes of an entry that influence exclusion
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Attributes {
     pub hidden: bool,
     pub system: bool,
 }
 
-/// What the indexer should do with an entry.
+/// What the indexer should do with an entry
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Decision {
-    /// Index the entry and descend into it.
+    /// Index the entry and descend into it
     Keep,
-    /// Index the entry itself, but skip everything below it.
+    /// Index the entry itself, but skip everything below it
     Prune,
-    /// Do not index the entry, nor anything below it.
+    /// Do not index the entry, nor anything below it
     Drop,
 }
 
-/// User-tunable exclusion rules. The defaults are the shipped policy.
+/// User-tunable exclusion rules. The defaults are the shipped policy
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RulesConfig {
     pub skip_hidden_dirs: bool,
@@ -211,13 +211,13 @@ impl Default for RulesConfig {
     }
 }
 
-/// Directory names that only count as junk next to a project file.
+/// Directory names that only count as junk next to a project file
 const CONDITIONAL_NAMES: &[&str] = &["target", "build", "dist", "out", "bin", "obj", "vendor"];
 
-/// Bump when the matching logic changes in a way the rules hash must notice.
+/// Bump when the matching logic changes in a way the rules hash must notice
 const RULES_VERSION: u8 = 1;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Rules {
     config: RulesConfig,
     prune_names: HashSet<String>,
@@ -246,7 +246,7 @@ impl Rules {
         })
     }
 
-    /// Rules that exclude nothing, used when the defaults fail to build.
+    /// Rules that exclude nothing, used when the defaults fail to build
     pub fn empty() -> Self {
         Self {
             config: RulesConfig {
@@ -268,7 +268,7 @@ impl Rules {
         &self.config
     }
 
-    /// Stable hash of the rules, stored in the index cache header.
+    /// Stable hash of the rules, stored in the index cache header
     pub fn settings_hash(&self) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         hash = fnv1a(&[RULES_VERSION], hash);
@@ -291,10 +291,10 @@ impl Rules {
         hash
     }
 
-    /// Decides what to do with one entry.
+    /// Decides what to do with one entry
     ///
     /// `priority` marks entries below user document folders: exclusions never
-    /// remove anything there.
+    /// remove anything there
     pub fn decide(
         &self,
         path: &str,
@@ -315,12 +315,12 @@ impl Rules {
             return Decision::Keep;
         }
 
-        // The entry itself is a heavy directory: keep the row, skip the contents.
+        // The entry itself is a heavy directory: keep the row, skip the contents
         if is_dir && self.prune_names.contains(lower.as_ref()) {
             return Decision::Prune;
         }
 
-        // Anything below a pruned or excluded directory goes away.
+        // Anything below a pruned or excluded directory goes away
         if self.has_excluded_ancestor(path) {
             return Decision::Drop;
         }
@@ -409,7 +409,7 @@ fn is_conditional_project_dir(name: &str, path: &str) -> bool {
     if !CONDITIONAL_NAMES.contains(&name) {
         return false;
     }
-    // The project file is a sibling of the directory, not inside it.
+    // The project file is a sibling of the directory, not inside it
     let Some(parent) = Path::new(path).parent() else {
         return false;
     };

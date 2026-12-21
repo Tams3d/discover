@@ -1,24 +1,32 @@
-//! Volume and priority-directory discovery.
+//! Volume and priority-directory discovery
 //!
-//! Environment lookups happen once and are cached for the process lifetime.
+//! Environment lookups happen once and are cached for the process lifetime
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-#[derive(Clone)]
+/// A directory or volume the indexer scans
+#[derive(Clone, Debug)]
 pub struct ScanRoot {
+    /// Absolute path of the root
     pub path: PathBuf,
+    /// True when the root is a user document directory
     pub priority: bool,
+    /// How the root is scanned
     pub kind: RootKind,
 }
 
-#[derive(Clone, Copy)]
+/// Scan strategy for a root
+#[derive(Clone, Copy, Debug)]
 pub enum RootKind {
+    /// NTFS volume, indexed through the MFT
     #[cfg(windows)]
     NtfsVolume(char),
+    /// Plain directory, indexed by walking it
     Directory,
 }
 
+/// Collects the volumes and directories that should be indexed
 pub fn discover_roots() -> Vec<ScanRoot> {
     let mut roots = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -43,7 +51,7 @@ pub fn discover_roots() -> Vec<ScanRoot> {
         push_root(&mut roots, &mut seen, path, false, RootKind::Directory);
     }
 
-    // Fallback: if no drives were discovered, index common user locations.
+    // Fallback: if no drives were discovered, index common user locations
     if roots.is_empty() {
         for path in priority_paths() {
             push_root(
@@ -80,7 +88,7 @@ fn push_root(
     });
 }
 
-/// User document directories, looked up from the environment exactly once.
+/// User document directories, looked up from the environment exactly once
 pub fn priority_paths() -> &'static [PathBuf] {
     static PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
     PATHS.get_or_init(collect_priority_paths)
@@ -134,7 +142,7 @@ fn collect_priority_paths() -> Vec<PathBuf> {
         }
     }
 
-    // Steam common locations; MFT covers them on NTFS, these help the walker.
+    // Steam common locations; MFT covers them on NTFS, these help the walker
     for variable in ["ProgramFiles(x86)", "ProgramFiles"] {
         if let Some(base) = std::env::var_os(variable).map(PathBuf::from) {
             paths.push(base.join("Steam"));
@@ -143,6 +151,7 @@ fn collect_priority_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Normalised prefixes of the priority directories
 pub fn priority_prefixes() -> Vec<String> {
     priority_paths()
         .iter()
@@ -151,6 +160,7 @@ pub fn priority_prefixes() -> Vec<String> {
         .collect()
 }
 
+/// Returns true when `path` is inside a priority directory
 pub fn is_priority_path(path: &str, prefixes: &[String]) -> bool {
     prefixes.iter().any(|prefix| {
         starts_with_ignore_ascii_case(path, prefix)
@@ -158,6 +168,7 @@ pub fn is_priority_path(path: &str, prefixes: &[String]) -> bool {
     })
 }
 
+/// Case-insensitive ASCII prefix check
 pub fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
     value.len() >= prefix.len()
         && value.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
@@ -191,7 +202,7 @@ fn fallback_drive_roots() -> Vec<PathBuf> {
 #[cfg(windows)]
 fn drive_letters() -> Vec<char> {
     use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
-    // SAFETY: GetLogicalDrives has no pointers/aliases and returns a bitmask.
+    // SAFETY: GetLogicalDrives has no pointers/aliases and returns a bitmask
     let mask = unsafe { GetLogicalDrives() };
     (0..26u32)
         .filter(|&i| (mask & (1 << i)) != 0)
@@ -217,7 +228,7 @@ fn is_ntfs_volume(letter: char) -> bool {
     let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
     let mut fs_name = [0u16; 32];
     // SAFETY: root is a valid NUL-terminated UTF-16 buffer; output pointers are valid
-    // writable buffers with lengths matching the provided sizes, or null for unused fields.
+    // writable buffers with lengths matching the provided sizes, or null for unused fields
     let ok = unsafe {
         GetVolumeInformationW(
             root.as_ptr(),

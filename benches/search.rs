@@ -1,3 +1,5 @@
+//! Search benchmarks over synthetic index snapshots
+
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -6,7 +8,7 @@ use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use discover::index::{RowFlags, SegmentBuilder, Snapshot};
 use discover::search::search_snapshot;
 
-/// Builds a synthetic index of `rows` entries with short names.
+/// Builds a synthetic index of `rows` entries with short names
 fn synthetic_snapshot(rows: usize) -> Snapshot {
     let mut builder = SegmentBuilder::new();
     for i in 0..rows {

@@ -1,12 +1,21 @@
+//! Tracing setup and the panic hook
+
 use std::path::PathBuf;
 
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
-/// Keeps the non-blocking log writer alive for the lifetime of the process.
+/// Keeps the non-blocking log writer alive for the lifetime of the process
 pub struct LogGuard {
     _file: tracing_appender::non_blocking::WorkerGuard,
 }
 
+impl std::fmt::Debug for LogGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogGuard").finish_non_exhaustive()
+    }
+}
+
+/// Installs the tracing subscriber and the panic hook
 pub fn init() -> LogGuard {
     let directory = log_directory();
     if let Err(err) = std::fs::create_dir_all(&directory) {

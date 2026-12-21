@@ -1,26 +1,26 @@
-//! Pure parser for the USN records returned by `FSCTL_ENUM_USN_DATA`.
+//! Pure parser for the USN records returned by `FSCTL_ENUM_USN_DATA`
 //!
 //! This module is deliberately platform independent: it only reads bytes, has
 //! no `unsafe`, and no `cfg` attributes. The Win32 volume handling lives in
-//! `search::index_volume_mft`.
+//! `index::mft_win`
 
 #![forbid(unsafe_code)]
 
 /// MFT record number mask. The high 16 bits of a file reference hold the
-/// sequence number and must not be used to identify a record.
+/// sequence number and must not be used to identify a record
 const RECORD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
-/// Size of the common header fields shared by V2 and V3 records.
+/// Size of the common header fields shared by V2 and V3 records
 const COMMON_HEADER: usize = 8;
-/// Size of a full `USN_RECORD_V2` header, before the file name.
+/// Size of a full `USN_RECORD_V2` header, before the file name
 const V2_HEADER: usize = 60;
-/// Size of a full `USN_RECORD_V3` header, before the file name.
+/// Size of a full `USN_RECORD_V3` header, before the file name
 const V3_HEADER: usize = 76;
 
-/// A file reference from a USN record.
+/// A file reference from a USN record
 ///
 /// V2 records fill `low` with a 64-bit reference; V3 records use a 128-bit
-/// reference split across `low` and `high`.
+/// reference split across `low` and `high`
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FileReference {
     low: u64,
@@ -28,42 +28,54 @@ pub struct FileReference {
 }
 
 impl FileReference {
+    /// Creates a reference from its low and high words
     pub const fn new(low: u64, high: u64) -> Self {
         Self { low, high }
     }
 
-    /// The MFT record number, without the sequence number.
+    /// The MFT record number, without the sequence number
     pub const fn record_number(self) -> u64 {
         self.low & RECORD_MASK
     }
 
+    /// The low 64 bits of the reference
     pub const fn low(self) -> u64 {
         self.low
     }
 
+    /// The high 64 bits of the reference, always zero for V2 records
     pub const fn high(self) -> u64 {
         self.high
     }
 }
 
-/// One parsed USN record.
+/// One parsed USN record
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UsnRecord<'a> {
+    /// Record format version, 2 or 3
     pub major_version: u16,
+    /// Reference of the file itself
     pub file: FileReference,
+    /// Reference of the containing directory
     pub parent: FileReference,
+    /// Update sequence number of the change
     pub usn: i64,
+    /// Change timestamp, in Windows file time
     pub timestamp: i64,
+    /// Bitmask describing what changed
     pub reason: u32,
+    /// Which component generated the change
     pub source_info: u32,
+    /// Security descriptor id at the time of the change
     pub security_id: u32,
+    /// Windows file attribute bits
     pub attributes: u32,
-    /// Raw UTF-16LE bytes of the file name.
+    /// Raw UTF-16LE bytes of the file name
     pub name: &'a [u8],
 }
 
 impl UsnRecord<'_> {
-    /// Decodes the UTF-16LE name, replacing invalid sequences.
+    /// Decodes the UTF-16LE name, replacing invalid sequences
     pub fn name_lossy(&self) -> String {
         let units = self
             .name
@@ -76,14 +88,14 @@ impl UsnRecord<'_> {
     }
 }
 
-/// Iterator over the records in a `FSCTL_ENUM_USN_DATA` output buffer.
+/// Iterator over the records in a `FSCTL_ENUM_USN_DATA` output buffer
 #[derive(Clone, Debug)]
 pub struct Records<'a> {
     remaining: &'a [u8],
 }
 
 impl<'a> Records<'a> {
-    /// Skips the leading 8-byte next-FRN header and yields the records.
+    /// Skips the leading 8-byte next-FRN header and yields the records
     pub fn new(buffer: &'a [u8]) -> Self {
         Self {
             remaining: buffer.get(COMMON_HEADER..).unwrap_or(&[]),
@@ -100,7 +112,7 @@ impl<'a> Iterator for Records<'a> {
                 return None;
             }
             let record_length = read_u32(self.remaining, 0)? as usize;
-            // A zero or tiny length would never advance the iterator.
+            // A zero or tiny length would never advance the iterator
             if record_length < COMMON_HEADER || record_length > self.remaining.len() {
                 return None;
             }
@@ -113,7 +125,7 @@ impl<'a> Iterator for Records<'a> {
     }
 }
 
-/// The FRN to resume enumeration from: the first 8 bytes of the buffer.
+/// The FRN to resume enumeration from: the first 8 bytes of the buffer
 pub fn next_file_reference(buffer: &[u8]) -> Option<u64> {
     read_u64(buffer, 0)
 }
@@ -158,7 +170,7 @@ fn parse_record(bytes: &[u8]) -> Option<UsnRecord<'_>> {
         _ => return None,
     };
 
-    // Names are UTF-16LE code units.
+    // Names are UTF-16LE code units
     if fields.name_length % 2 != 0 {
         return None;
     }
