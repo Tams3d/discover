@@ -17,6 +17,7 @@ use crate::ui::launcher::Launcher;
 const POLL_INTERVAL: Duration = Duration::from_millis(30);
 
 pub fn run() {
+    crate::autostart::ensure_enabled();
     let rx = spawn_hotkey_listener();
 
     application().with_assets(assets::Assets).run(move |cx| {
@@ -92,6 +93,9 @@ fn open_launcher_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<La
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(window_bounds(window_size, cx))),
             titlebar: None,
+            // Background launcher: the hotkey shows the window, nothing else does.
+            show: false,
+            focus: false,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -106,10 +110,7 @@ fn open_launcher_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<La
                 })
                 .detach();
 
-            let view = cx.new(|cx| Launcher::new(window, cx));
-            #[cfg(target_os = "windows")]
-            set_window_visibility(window, false);
-            view
+            cx.new(|cx| Launcher::new(window, cx))
         },
     )
 }

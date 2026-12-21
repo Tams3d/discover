@@ -58,6 +58,21 @@ impl Launcher {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search apps and files..."));
         input.update(cx, |state, cx| state.focus(window, cx));
 
+        // Closing the window only hides it: Discover keeps running in the
+        // background so the global hotkey always works.
+        let entity = cx.entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            entity.update(cx, |launcher, _| launcher.visible = false);
+            #[cfg(target_os = "windows")]
+            crate::app::hide_window(window);
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = window;
+                cx.hide();
+            }
+            false
+        });
+
         let index = Arc::new(Index::new());
         index::spawn_indexer(Arc::clone(&index));
 

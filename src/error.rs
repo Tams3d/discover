@@ -12,6 +12,10 @@ pub enum CoreError {
 /// Errors surfaced by the desktop application.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("registry error: {0}")]
+    Registry(String),
     #[error("global hotkey: {0}")]
     Hotkey(String),
     #[error("window handle is not a Win32 handle")]
