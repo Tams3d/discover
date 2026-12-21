@@ -7,15 +7,18 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::System::Ioctl::{FSCTL_ENUM_USN_DATA, MFT_ENUM_DATA_V0};
+use windows_sys::Win32::System::Ioctl::{
+    FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, MFT_ENUM_DATA_V0, USN_JOURNAL_DATA_V0,
+};
 
+use crate::cache::JournalState;
 use crate::error::CoreError;
 use crate::index::Index;
 use crate::index::build::{RawRow, build_segment};
@@ -38,7 +41,23 @@ pub fn scan_volume(
     Ok(())
 }
 
-fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
+/// Owns a volume handle and closes it exactly once
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        // SAFETY: the handle was returned by CreateFileW and is owned by
+        // this guard, so it is closed exactly once
+        if unsafe { CloseHandle(self.0) } == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "failed to close the volume handle"
+            );
+        }
+    }
+}
+
+fn open_volume(letter: char) -> Result<HANDLE, CoreError> {
     let volume_path: Vec<u16> = format!("\\\\.\\{letter}:\0").encode_utf16().collect();
     // SAFETY: volume_path is a NUL-terminated UTF-16 string; the other pointers
     // are null, and the access/share flags are plain constants
@@ -59,20 +78,11 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
             "failed to open volume {letter}: {err}"
         )));
     }
+    Ok(handle)
+}
 
-    struct HandleGuard(windows_sys::Win32::Foundation::HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            // SAFETY: the handle was returned by CreateFileW and is owned by
-            // this guard, so it is closed exactly once
-            if unsafe { CloseHandle(self.0) } == 0 {
-                tracing::warn!(
-                    error = %std::io::Error::last_os_error(),
-                    "failed to close the volume handle"
-                );
-            }
-        }
-    }
+fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
+    let handle = open_volume(letter)?;
     let _guard = HandleGuard(handle);
 
     let mut rows = Vec::new();
@@ -145,4 +155,75 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
         attributes: Attributes::default(),
     });
     Ok(rows)
+}
+
+/// Polls a volume's USN journal and calls `on_change` when it advances
+///
+/// The volume handle stays open inside the watcher thread, so nothing
+/// non-Send crosses a thread boundary
+pub fn spawn_journal_watcher(letter: char, on_change: impl Fn() + Send + 'static) {
+    std::thread::spawn(move || {
+        let handle = match open_volume(letter) {
+            Ok(handle) => handle,
+            Err(err) => {
+                tracing::debug!(%err, "journal watcher unavailable");
+                return;
+            }
+        };
+        let _guard = HandleGuard(handle);
+        let mut last = match query_journal(handle) {
+            Ok(state) => state,
+            Err(err) => {
+                tracing::debug!(%err, "journal watcher unavailable");
+                return;
+            }
+        };
+
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            match query_journal(handle) {
+                Ok(state) => {
+                    if state.journal_id != last.journal_id || state.next_usn != last.next_usn {
+                        last = state;
+                        on_change();
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "journal watcher stopped");
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// Reads the current journal id and next USN of an open volume
+fn query_journal(handle: HANDLE) -> Result<JournalState, CoreError> {
+    // SAFETY: USN_JOURNAL_DATA_V0 is plain data, a zeroed value is valid
+    let mut data: USN_JOURNAL_DATA_V0 = unsafe { std::mem::zeroed() };
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: the handle is valid and data is a writable output buffer of the
+    // size passed to DeviceIoControl
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_QUERY_USN_JOURNAL,
+            std::ptr::null_mut(),
+            0,
+            &mut data as *mut _ as *mut _,
+            std::mem::size_of::<USN_JOURNAL_DATA_V0>() as u32,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(CoreError::Mft(format!(
+            "failed to query the USN journal: {err}"
+        )));
+    }
+    Ok(JournalState {
+        journal_id: data.UsnJournalID,
+        next_usn: data.NextUsn,
+    })
 }

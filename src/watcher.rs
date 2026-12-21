@@ -1,24 +1,33 @@
-//! Watches a file and runs a callback when it changes
+//! Watches files or directories and runs a callback when they change
 //!
-//! Events are coalesced so an editor that writes the file several times only
-//! triggers one reload
+//! Events are coalesced, so a burst of writes from one save only triggers a
+//! single reload
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use notify::{RecursiveMode, Watcher};
 
-/// Starts watching `path` on a background thread
-pub fn spawn(path: PathBuf, on_change: impl Fn() + Send + 'static) {
-    std::thread::spawn(move || run(path, on_change));
+/// Watches one file (through its parent directory)
+pub fn spawn_file(path: PathBuf, on_change: impl Fn() + Send + 'static) {
+    spawn(vec![path], false, Duration::from_millis(250), on_change);
 }
 
-fn run(path: PathBuf, on_change: impl Fn()) {
-    let Some(directory) = path.parent().map(std::path::Path::to_path_buf) else {
-        tracing::error!(path = %path.display(), "watched file has no parent directory");
-        return;
-    };
+/// Watches directories recursively, coalescing events for `debounce`
+pub fn spawn_dirs(paths: Vec<PathBuf>, debounce: Duration, on_change: impl Fn() + Send + 'static) {
+    spawn(paths, true, debounce, on_change);
+}
 
+fn spawn(
+    paths: Vec<PathBuf>,
+    recursive: bool,
+    debounce: Duration,
+    on_change: impl Fn() + Send + 'static,
+) {
+    std::thread::spawn(move || run(paths, recursive, debounce, on_change));
+}
+
+fn run(paths: Vec<PathBuf>, recursive: bool, debounce: Duration, on_change: impl Fn()) {
     let (events, incoming) = async_channel::unbounded();
     let mut watcher = match notify::recommended_watcher(move |event| {
         if events.try_send(event).is_err() {
@@ -31,8 +40,35 @@ fn run(path: PathBuf, on_change: impl Fn()) {
             return;
         }
     };
-    if let Err(err) = watcher.watch(&directory, RecursiveMode::NonRecursive) {
-        tracing::error!(%err, path = %directory.display(), "failed to watch the config directory");
+
+    let mode = if recursive {
+        RecursiveMode::Recursive
+    } else {
+        RecursiveMode::NonRecursive
+    };
+    let mut watched = 0usize;
+    for path in &paths {
+        let target = if recursive {
+            path.clone()
+        } else {
+            match path.parent() {
+                Some(parent) => parent.to_path_buf(),
+                None => {
+                    tracing::error!(path = %path.display(), "watched file has no parent directory");
+                    continue;
+                }
+            }
+        };
+        if !target.exists() {
+            continue;
+        }
+        match watcher.watch(&target, mode) {
+            Ok(()) => watched += 1,
+            Err(err) => tracing::error!(%err, path = %target.display(), "failed to watch a path"),
+        }
+    }
+    if watched == 0 {
+        tracing::debug!("nothing to watch");
         return;
     }
 
@@ -40,8 +76,17 @@ fn run(path: PathBuf, on_change: impl Fn()) {
     let _watcher = watcher;
     while let Ok(event) = incoming.recv_blocking() {
         match event {
-            Ok(event) if event.paths.iter().any(|changed| changed == &path) => {}
-            Ok(_) => continue,
+            Ok(event) => {
+                // A file watch only cares about that exact file
+                if !recursive
+                    && !event
+                        .paths
+                        .iter()
+                        .any(|changed| paths.iter().any(|path| changed == path))
+                {
+                    continue;
+                }
+            }
             Err(err) => {
                 tracing::warn!(%err, "file watcher error");
                 continue;
@@ -49,7 +94,7 @@ fn run(path: PathBuf, on_change: impl Fn()) {
         }
 
         // Coalesce the burst of events a single save produces
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(debounce);
         while incoming.try_recv().is_ok() {}
         on_change();
     }

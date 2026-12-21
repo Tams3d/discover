@@ -621,7 +621,19 @@ pub struct Index {
     generation: AtomicU64,
     indexing: AtomicBool,
     notify: (async_channel::Sender<()>, async_channel::Receiver<()>),
-    rescan: (async_channel::Sender<()>, async_channel::Receiver<()>),
+    rescan: (
+        async_channel::Sender<RescanRequest>,
+        async_channel::Receiver<RescanRequest>,
+    ),
+}
+
+/// Why the indexer was asked to rescan
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RescanRequest {
+    /// Explicit request (tray, config change): rebuild now
+    Manual,
+    /// File system watcher: rebuild unless one just finished
+    Background,
 }
 
 impl Default for Index {
@@ -647,17 +659,26 @@ impl Index {
 
     /// Asks the indexer to rebuild the index
     pub fn request_rescan(&self) {
-        match self.rescan.0.try_send(()) {
+        self.send_rescan(RescanRequest::Manual);
+    }
+
+    /// Asks for a rebuild after file system changes
+    pub fn request_background_rescan(&self) {
+        self.send_rescan(RescanRequest::Background);
+    }
+
+    fn send_rescan(&self, request: RescanRequest) {
+        match self.rescan.0.try_send(request) {
             Ok(()) => {}
             // A pending request already covers this one
-            Err(async_channel::TrySendError::Full(())) => {}
-            Err(async_channel::TrySendError::Closed(())) => {
+            Err(async_channel::TrySendError::Full(_)) => {}
+            Err(async_channel::TrySendError::Closed(_)) => {
                 tracing::debug!("indexer is not running");
             }
         }
     }
 
-    fn rescan(&self) -> &async_channel::Receiver<()> {
+    fn rescan(&self) -> &async_channel::Receiver<RescanRequest> {
         &self.rescan.1
     }
 

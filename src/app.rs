@@ -79,7 +79,7 @@ pub fn run() {
         let watched = Arc::clone(&config);
         let watcher_signals = signals.clone();
         let watcher_hotkeys = hotkey_updater.clone();
-        crate::watcher::spawn(path, move || {
+        crate::watcher::spawn_file(path, move || {
             let loaded = crate::config::load();
             if let Some(problem) = &loaded.problem {
                 tracing::error!("{problem}");

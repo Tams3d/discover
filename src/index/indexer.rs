@@ -10,7 +10,7 @@ use crate::rules::Rules;
 
 #[cfg(windows)]
 use super::mft_win;
-use super::{Index, Snapshot, lock, roots, walk};
+use super::{Index, RescanRequest, Snapshot, lock, roots, walk};
 
 /// Starts the background indexer and returns immediately
 pub fn spawn_indexer(index: Arc<Index>, config: config::Shared) {
@@ -58,16 +58,65 @@ fn run_indexer(index: Arc<Index>, config: config::Shared) {
     index.set_indexing(false);
     spawn_cache_writer(Arc::clone(&index), Arc::clone(&config), journal);
 
-    // Later rebuilds are requested by the tray or a config change
-    while index.rescan().recv_blocking().is_ok() {
+    spawn_watchers(&index);
+
+    // Later rebuilds are requested by the tray, the config or a watcher
+    let mut last_scan: Option<std::time::Instant> = None;
+    while let Ok(mut request) = index.rescan().recv_blocking() {
+        // Coalesce pending requests, keeping an explicit one
+        while let Ok(next) = index.rescan().try_recv() {
+            if next == RescanRequest::Manual {
+                request = next;
+            }
+        }
+        // Watcher churn should not keep the indexer busy forever
+        if request == RescanRequest::Background
+            && last_scan.is_some_and(|at| at.elapsed() < BACKGROUND_COOLDOWN)
+        {
+            continue;
+        }
+
         index.set_indexing(true);
         let rules = rules_for(&config.load_full());
         rebuild(&index, &rules);
         index.set_indexing(false);
+        last_scan = Some(std::time::Instant::now());
         if let Err(err) = cache::save(&index.load_full(), config.load().settings_hash(), journal) {
             tracing::warn!(%err, "failed to save the index cache");
         }
     }
+}
+
+/// Minimum gap between watcher-triggered rebuilds
+const BACKGROUND_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Feeds file system changes into the rescan channel
+fn spawn_watchers(index: &Arc<Index>) {
+    let directory_index = Arc::clone(index);
+    crate::watcher::spawn_dirs(
+        roots::priority_paths().to_vec(),
+        Duration::from_secs(30),
+        move || directory_index.request_background_rescan(),
+    );
+
+    #[cfg(windows)]
+    for root in roots::discover_roots() {
+        if let roots::RootKind::NtfsVolume(letter) = root.kind {
+            let journal_index = Arc::clone(index);
+            mft_win::spawn_journal_watcher(letter, move || {
+                journal_index.request_background_rescan();
+            });
+        }
+    }
+
+    // Safety net: periodic rescans catch anything the watchers missed
+    let periodic = Arc::clone(index);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(1800));
+            periodic.request_rescan();
+        }
+    });
 }
 
 /// Scans every root into `index`
