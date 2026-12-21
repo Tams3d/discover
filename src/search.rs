@@ -77,9 +77,7 @@ pub fn search_snapshot(
 fn pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let cores = std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(4);
+        let cores = std::thread::available_parallelism().map_or(4, |count| count.get());
         let threads = cores.saturating_sub(1).max(2);
         match rayon::ThreadPoolBuilder::new()
             .num_threads(threads)

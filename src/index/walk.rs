@@ -63,8 +63,7 @@ pub fn scan_root(
                             .iter()
                             .rev()
                             .find(|(depth, _)| *depth < entry.depth())
-                            .map(|(_, id)| *id)
-                            .unwrap_or(0)
+                            .map_or(0, |(_, id)| *id)
                     };
                     lock(&filter_buffered).push(BufferedRow {
                         parent,
@@ -107,7 +106,7 @@ pub fn scan_root(
             {
                 stack.pop();
             }
-            let parent = stack.last().map(|(_, id)| *id).unwrap_or(0);
+            let parent = stack.last().map_or(0, |(_, id)| *id);
             let id = index.ids().allocate();
             stack.push((depth, id));
             (parent, id)

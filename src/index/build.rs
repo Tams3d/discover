@@ -204,8 +204,7 @@ pub fn build_segment(
         let name_lower = name.to_lowercase();
         let parent = entry
             .parent_local
-            .map(|local| start + RowId::from(local))
-            .unwrap_or(0);
+            .map_or(0, |local| start + RowId::from(local));
         let key = start + builder.len() as RowId;
         builder.push(key, parent, entry.flags, &name, &name_lower);
     }

@@ -768,8 +768,7 @@ fn run_indexer(index: Arc<Index>) {
 
     let queue = Arc::new(Mutex::new(VecDeque::from(scan_roots)));
     let worker_count = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(4)
+        .map_or(4, |count| count.get())
         .clamp(2, 8);
 
     let handles = (0..worker_count)
