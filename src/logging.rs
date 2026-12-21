@@ -1,6 +1,6 @@
 //! Tracing setup and the panic hook
 //!
-//! Logs are plain text in daily files under `%LOCALAPPDATA%\discover\logs`.
+//! Logs are plain text in daily files under `%LOCALAPPDATA%\discover\logs`
 //! The level comes from `RUST_LOG` (default `info`), old files are rotated
 //! out, and panics are also written synchronously so they survive an abort
 
@@ -27,19 +27,23 @@ pub fn init() -> LogGuard {
     let directory = log_directory();
     if let Err(err) = std::fs::create_dir_all(&directory) {
         eprintln!(
-            "discover: cannot create log directory {}: {err}",
+            "{}: cannot create log directory {}: {err}",
+            crate::identity::APP_SLUG,
             directory.display()
         );
     }
 
     let appender = tracing_appender::rolling::RollingFileAppender::builder()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix("discover.log")
+        .filename_prefix(crate::identity::LOG_PREFIX)
         .max_log_files(MAX_LOG_FILES)
         .build(&directory)
         .unwrap_or_else(|err| {
-            eprintln!("discover: log rotation unavailable ({err}); using one file");
-            tracing_appender::rolling::never(&directory, "discover.log")
+            eprintln!(
+                "{}: log rotation unavailable ({err}); using one file",
+                crate::identity::APP_SLUG
+            );
+            tracing_appender::rolling::never(&directory, crate::identity::LOG_PREFIX)
         });
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -61,13 +65,9 @@ pub fn init() -> LogGuard {
 
 /// Directory that holds the rotating log files
 pub fn log_directory() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Local"))
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("discover").join("logs")
+    crate::identity::local_data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("logs")
 }
 
 fn install_panic_hook() {
@@ -77,7 +77,7 @@ fn install_panic_hook() {
 
         // The async writer can lose its buffer when the process aborts, so
         // keep a synchronous text copy of the panic and its backtrace
-        let path = log_directory().join("panic.log");
+        let path = log_directory().join(crate::identity::PANIC_LOG);
         match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -86,10 +86,18 @@ fn install_panic_hook() {
             Ok(mut file) => {
                 use std::io::Write;
                 if let Err(err) = writeln!(file, "{info}\n{backtrace}") {
-                    eprintln!("discover: cannot write {}: {err}", path.display());
+                    eprintln!(
+                        "{}: cannot write {}: {err}",
+                        crate::identity::APP_SLUG,
+                        path.display()
+                    );
                 }
             }
-            Err(err) => eprintln!("discover: cannot open {}: {err}", path.display()),
+            Err(err) => eprintln!(
+                "{}: cannot open {}: {err}",
+                crate::identity::APP_SLUG,
+                path.display()
+            ),
         }
     }));
 }

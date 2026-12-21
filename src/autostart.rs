@@ -7,7 +7,7 @@
 use crate::error::AppError;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const VALUE_NAME: &str = "Discover";
+const VALUE_NAME: &str = crate::identity::APP_NAME;
 
 /// Ensures Discover launches at sign-in. Safe to call on every start
 pub fn ensure_enabled() {
@@ -17,7 +17,7 @@ pub fn ensure_enabled() {
     }
     #[cfg(target_os = "windows")]
     if let Err(err) = register() {
-        tracing::error!(%err, "failed to register Discover for startup");
+        tracing::error!(%err, app = crate::identity::APP_NAME, "failed to register for startup");
     }
 }
 

@@ -171,7 +171,7 @@ pub fn spawn_journal_watcher(letter: char, on_change: impl Fn() + Send + 'static
             }
         };
         let _guard = HandleGuard(handle);
-        let mut last = match query_journal(handle) {
+        let mut last = match query_journal_handle(handle) {
             Ok(state) => state,
             Err(err) => {
                 tracing::debug!(%err, "journal watcher unavailable");
@@ -181,7 +181,7 @@ pub fn spawn_journal_watcher(letter: char, on_change: impl Fn() + Send + 'static
 
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
-            match query_journal(handle) {
+            match query_journal_handle(handle) {
                 Ok(state) => {
                     if state.journal_id != last.journal_id || state.next_usn != last.next_usn {
                         last = state;
@@ -197,8 +197,15 @@ pub fn spawn_journal_watcher(letter: char, on_change: impl Fn() + Send + 'static
     });
 }
 
+/// Reads the current journal position of a volume
+pub fn query_journal(letter: char) -> Result<JournalState, CoreError> {
+    let handle = open_volume(letter)?;
+    let _guard = HandleGuard(handle);
+    query_journal_handle(handle)
+}
+
 /// Reads the current journal id and next USN of an open volume
-fn query_journal(handle: HANDLE) -> Result<JournalState, CoreError> {
+fn query_journal_handle(handle: HANDLE) -> Result<JournalState, CoreError> {
     // SAFETY: USN_JOURNAL_DATA_V0 is plain data, a zeroed value is valid
     let mut data: USN_JOURNAL_DATA_V0 = unsafe { std::mem::zeroed() };
     let mut bytes_returned: u32 = 0;

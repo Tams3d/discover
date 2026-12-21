@@ -81,7 +81,7 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
         let threads = cores.saturating_sub(1).max(2);
         match rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
-            .thread_name(|worker| format!("discover-search-{worker}"))
+            .thread_name(|worker| format!("{}-search-{worker}", crate::identity::APP_SLUG))
             .build()
         {
             Ok(pool) => Some(pool),

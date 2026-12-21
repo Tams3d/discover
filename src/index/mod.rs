@@ -425,7 +425,7 @@ impl SegmentBuilder {
 /// An immutable view of the index. Segments are kept ordered by first key
 /// An immutable view of the index
 ///
-/// Base segments are ordered by first key and have disjoint key ranges.
+/// Base segments are ordered by first key and have disjoint key ranges
 /// Deltas are newer, may overlap the base, and resolve newest first
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {

@@ -1,4 +1,4 @@
-//! Discover: a fast application launcher.
+//! Discover: a fast application launcher
 
 pub mod app;
 pub mod index;
@@ -13,6 +13,7 @@ mod autostart;
 mod cache;
 mod config;
 mod error;
+mod identity;
 mod layout;
 mod providers;
 mod rules;

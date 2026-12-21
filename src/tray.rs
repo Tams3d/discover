@@ -73,8 +73,8 @@ mod imp {
     }
 
     fn run() {
-        let class_name = wide("DiscoverTrayWindow");
-        let window_name = wide("Discover");
+        let class_name = wide(&format!("{}TrayWindow", crate::identity::APP_NAME));
+        let window_name = wide(crate::identity::APP_NAME);
         // SAFETY: a null request returns the handle of the running executable
         let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
         let class = WNDCLASSW {
@@ -158,7 +158,7 @@ mod imp {
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAY,
             hIcon: icon,
-            szTip: tip("Discover"),
+            szTip: tip(crate::identity::APP_NAME),
             ..Default::default()
         };
         // SAFETY: data is fully initialised and hwnd is a valid window

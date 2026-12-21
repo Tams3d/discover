@@ -29,10 +29,22 @@ fn save_sample(name: &str) -> PathBuf {
         &path,
         &sample_snapshot(),
         42,
-        JournalState {
-            journal_id: 7,
-            next_usn: 99,
-        },
+        &[
+            VolumeJournal {
+                letter: 'C',
+                state: JournalState {
+                    journal_id: 7,
+                    next_usn: 99,
+                },
+            },
+            VolumeJournal {
+                letter: 'D',
+                state: JournalState {
+                    journal_id: 8,
+                    next_usn: 5,
+                },
+            },
+        ],
     )
     .expect("save cache");
     path
@@ -41,17 +53,20 @@ fn save_sample(name: &str) -> PathBuf {
 #[test]
 fn round_trips_segments() {
     let path = save_sample("roundtrip.bin");
-    let (snapshot, journal) = load_from(&path, 42)
+    let (snapshot, journals) = load_from(&path, 42)
         .expect("load cache")
         .expect("cache exists");
 
+    assert_eq!(journals.len(), 2);
+    assert_eq!(journals[0].letter, 'C');
     assert_eq!(
-        journal,
+        journals[0].state,
         JournalState {
             journal_id: 7,
             next_usn: 99
         }
     );
+    assert_eq!(journals[1].letter, 'D');
     assert_eq!(snapshot.len(), 3);
     let rows = snapshot.iter().collect::<Vec<_>>();
     // The lowercase arena is rebuilt from the stored names
@@ -94,10 +109,12 @@ fn rejects_bit_flip() {
 
 #[test]
 fn rejects_absurd_segment_counts() {
-    let path = save_sample("segments.bin");
+    let path = temp_path("segments.bin");
+    let _ = std::fs::remove_file(&path);
+    save_to(&path, &sample_snapshot(), 42, &[]).expect("save cache");
     let mut bytes = std::fs::read(&path).expect("read cache");
-    // magic + version + rules hash + journal id + next usn
-    let count_offset = MAGIC.len() + 1 + 8 + 8 + 8;
+    // magic + version + rules hash + journal count (no journal entries)
+    let count_offset = MAGIC.len() + 1 + 8 + 4;
     bytes[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     let len = bytes.len();
     let crc = crc32fast::hash(&bytes[..len - 4]);
@@ -137,7 +154,7 @@ fn five_million_rows_load_under_the_budget() {
     snapshot.push(Arc::new(builder.finish()));
 
     let path = temp_path("five-million.bin");
-    save_to(&path, &snapshot, 42, JournalState::default()).expect("save cache");
+    save_to(&path, &snapshot, 42, &[]).expect("save cache");
     let started = std::time::Instant::now();
     let loaded = load_from(&path, 42)
         .expect("load cache")

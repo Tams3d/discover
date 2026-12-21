@@ -153,7 +153,9 @@ pub fn run() {
 fn show_message(text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
 
-    let title: Vec<u16> = "Discover\0".encode_utf16().collect();
+    let title: Vec<u16> = format!("{}\0", crate::identity::APP_NAME)
+        .encode_utf16()
+        .collect();
     let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     // SAFETY: both strings are NUL-terminated UTF-16 and a null owner is allowed
     unsafe {
@@ -199,8 +201,10 @@ impl HotkeyUpdater {
     }
 
     fn post(&self, update: HotkeyUpdate) {
-        if self.updates.try_send(update).is_err() {
-            tracing::debug!("hotkey thread is not accepting updates");
+        // Blocking is fine from the background callers, and a dropped update
+        // would silently lose a hotkey change
+        if let Err(err) = self.updates.send_blocking(update) {
+            tracing::debug!(?err, "hotkey thread is not accepting updates");
             return;
         }
         #[cfg(target_os = "windows")]
@@ -494,10 +498,7 @@ fn clear_old_logs() {
 
 /// Application data directory (`%LOCALAPPDATA%\discover`)
 fn data_directory() -> std::path::PathBuf {
-    let logs = crate::logging::log_directory();
-    logs.parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or(logs)
+    crate::identity::local_data_dir().unwrap_or_else(std::env::temp_dir)
 }
 
 fn open_folder(directory: &std::path::Path) {

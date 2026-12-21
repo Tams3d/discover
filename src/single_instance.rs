@@ -10,9 +10,6 @@ mod imp {
         CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForSingleObject,
     };
 
-    const MUTEX_NAME: &str = "Local\\Discover.Launcher";
-    const SHOW_EVENT_NAME: &str = "Local\\Discover.Show";
-
     /// Keeps the first instance alive for the process lifetime
     pub struct InstanceGuard {
         mutex: HANDLE,
@@ -32,7 +29,7 @@ mod imp {
     /// Returns a guard for the first instance, or `None` after signalling the
     /// running instance to show itself
     pub fn acquire() -> Option<InstanceGuard> {
-        let mutex_name = wide(MUTEX_NAME);
+        let mutex_name = wide(crate::identity::INSTANCE_MUTEX);
         // SAFETY: the name is NUL-terminated UTF-16, attributes are null and
         // the mutex starts unowned
         let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
@@ -49,7 +46,7 @@ mod imp {
         // SAFETY: no pointers; reads the calling thread's last error state
         let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
 
-        let show_name = wide(SHOW_EVENT_NAME);
+        let show_name = wide(crate::identity::SHOW_EVENT);
         // SAFETY: the name is NUL-terminated UTF-16, attributes are null and
         // the event starts unsignalled
         let show = unsafe { CreateEventW(std::ptr::null(), 0, 0, show_name.as_ptr()) };

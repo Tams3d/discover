@@ -178,11 +178,7 @@ pub(crate) fn save_to(path: &Path, config: &Config) -> std::io::Result<()> {
 
 /// Path of the user configuration file
 pub fn config_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| {
-        std::env::var_os("USERPROFILE")
-            .map(|profile| PathBuf::from(profile).join("AppData").join("Roaming"))
-    })?;
-    Some(base.join("discover").join("config.json"))
+    crate::identity::roaming_config_dir().map(|dir| dir.join("config.json"))
 }
 
 #[cfg(test)]

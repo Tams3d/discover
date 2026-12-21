@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::cache::{self, JournalState};
+use crate::cache::{self, VolumeJournal};
 use crate::config::{self, Config};
 use crate::rules::Rules;
 
@@ -30,33 +30,36 @@ fn rules_for(config: &Config) -> Rules {
 fn run_indexer(index: Arc<Index>, config: config::Shared) {
     let rules = rules_for(&config.load_full());
     let rules_hash = config.load().settings_hash();
-    let journal = match cache::load(rules_hash) {
-        Ok(Some((snapshot, journal))) => {
+    let cached_journals = match cache::load(rules_hash) {
+        Ok(Some((snapshot, journals))) => {
             if let Some(max) = snapshot.max_key() {
                 index.ids().ensure_after(max);
             }
             index.replace(snapshot);
-            journal
+            journals
         }
-        Ok(None) => JournalState::default(),
+        Ok(None) => Vec::new(),
         Err(err) => {
             tracing::warn!(%err, "discarding the index cache");
-            JournalState::default()
+            Vec::new()
         }
     };
-    // With a cache the fresh scan builds aside and swaps in when complete;
-    // without one it streams into the live index so results appear early
+
+    // Without a cache the scan streams into the live index so results appear
+    // early; a current cache skips the scan entirely
     if index.load_full().is_empty() {
         scan(&index, &rules);
+    } else if journal_is_current(&cached_journals) {
+        tracing::info!("index cache is current; skipping the initial rescan");
     } else {
         rebuild(&index, &rules);
     }
 
-    if let Err(err) = cache::save(&index.load_full(), rules_hash, journal) {
+    if let Err(err) = cache::save(&index.load_full(), rules_hash, &journal_states()) {
         tracing::warn!(%err, "failed to save the index cache");
     }
     index.set_indexing(false);
-    spawn_cache_writer(Arc::clone(&index), Arc::clone(&config), journal);
+    spawn_cache_writer(Arc::clone(&index), Arc::clone(&config));
 
     spawn_watchers(&index);
 
@@ -81,7 +84,11 @@ fn run_indexer(index: Arc<Index>, config: config::Shared) {
         rebuild(&index, &rules);
         index.set_indexing(false);
         last_scan = Some(std::time::Instant::now());
-        if let Err(err) = cache::save(&index.load_full(), config.load().settings_hash(), journal) {
+        if let Err(err) = cache::save(
+            &index.load_full(),
+            config.load().settings_hash(),
+            &journal_states(),
+        ) {
             tracing::warn!(%err, "failed to save the index cache");
         }
     }
@@ -89,6 +96,68 @@ fn run_indexer(index: Arc<Index>, config: config::Shared) {
 
 /// Minimum gap between watcher-triggered rebuilds
 const BACKGROUND_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Current journal position of every NTFS volume
+fn journal_states() -> Vec<VolumeJournal> {
+    #[cfg(windows)]
+    {
+        roots::discover_roots()
+            .into_iter()
+            .filter_map(|root| match root.kind {
+                roots::RootKind::NtfsVolume(letter) => Some(letter),
+                roots::RootKind::Directory => None,
+            })
+            .filter_map(|letter| match mft_win::query_journal(letter) {
+                Ok(state) => Some(VolumeJournal { letter, state }),
+                Err(err) => {
+                    tracing::debug!(%err, "journal position unavailable");
+                    None
+                }
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// True when the cached journals still match the volumes
+fn journal_is_current(cached: &[VolumeJournal]) -> bool {
+    #[cfg(windows)]
+    {
+        let mut checked = 0usize;
+        for root in roots::discover_roots() {
+            let letter = match root.kind {
+                roots::RootKind::NtfsVolume(letter) => letter,
+                // A walked root cannot be vouched for by a journal
+                roots::RootKind::Directory => return false,
+            };
+            let Some(expectation) = cached.iter().find(|journal| journal.letter == letter) else {
+                return false;
+            };
+            match mft_win::query_journal(letter) {
+                Ok(state)
+                    if state.journal_id == expectation.state.journal_id
+                        && state.next_usn == expectation.state.next_usn =>
+                {
+                    checked += 1;
+                }
+                Ok(_) => return false,
+                Err(err) => {
+                    tracing::debug!(%err, "cannot verify the journal; rescanning");
+                    return false;
+                }
+            }
+        }
+        checked > 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cached;
+        false
+    }
+}
 
 /// Feeds file system changes into the rescan channel
 fn spawn_watchers(index: &Arc<Index>) {
@@ -171,7 +240,7 @@ fn rebuild(index: &Arc<Index>, rules: &Rules) {
 }
 
 /// Persists the index every ten minutes when it changed
-fn spawn_cache_writer(index: Arc<Index>, config: config::Shared, journal: JournalState) {
+fn spawn_cache_writer(index: Arc<Index>, config: config::Shared) {
     std::thread::spawn(move || {
         let mut saved = index.generation();
         loop {
@@ -181,7 +250,7 @@ fn spawn_cache_writer(index: Arc<Index>, config: config::Shared, journal: Journa
                 continue;
             }
             let snapshot = index.load_full();
-            match cache::save(&snapshot, config.load().settings_hash(), journal) {
+            match cache::save(&snapshot, config.load().settings_hash(), &journal_states()) {
                 Ok(()) => saved = generation,
                 Err(err) => tracing::warn!(%err, "failed to save the index cache"),
             }

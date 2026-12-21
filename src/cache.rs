@@ -11,13 +11,14 @@ use std::path::{Path, PathBuf};
 use crate::error::CoreError;
 use crate::index::{RowFlags, RowId, Segment, Snapshot};
 
-const MAGIC: &[u8; 8] = b"DSCVCH5\0";
-const VERSION: u8 = 1;
-const CACHE_FILE_NAME: &str = "index-cache-v5.bin";
+/// Format marker; the version byte that follows is the only version
+const MAGIC: &[u8; 8] = b"DSCVCH\0\0";
+const VERSION: u8 = 2;
 
 /// Hard caps applied to the untrusted cache file
 const MAX_SEGMENTS: usize = 100_000;
 const MAX_ROWS_PER_SEGMENT: usize = 50_000_000;
+const MAX_JOURNALS: usize = 64;
 
 /// Where the USN journal of a volume stood when the cache was written
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -28,18 +29,22 @@ pub struct JournalState {
     pub next_usn: i64,
 }
 
+/// Journal position of one volume
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VolumeJournal {
+    /// Drive letter
+    pub letter: char,
+    /// Journal id and next USN
+    pub state: JournalState,
+}
+
 /// Absolute path of the cache file
 pub fn cache_path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Local"))
-        })?;
-    Some(base.join("discover").join(CACHE_FILE_NAME))
+    crate::identity::local_data_dir().map(|dir| dir.join(crate::identity::CACHE_FILE))
 }
 
 /// Loads the cached snapshot when it matches `rules_hash`
-pub fn load(rules_hash: u64) -> Result<Option<(Snapshot, JournalState)>, CoreError> {
+pub fn load(rules_hash: u64) -> Result<Option<(Snapshot, Vec<VolumeJournal>)>, CoreError> {
     let Some(path) = cache_path() else {
         return Ok(None);
     };
@@ -47,13 +52,17 @@ pub fn load(rules_hash: u64) -> Result<Option<(Snapshot, JournalState)>, CoreErr
 }
 
 /// Saves the snapshot atomically under `rules_hash`
-pub fn save(snapshot: &Snapshot, rules_hash: u64, journal: JournalState) -> Result<(), CoreError> {
+pub fn save(
+    snapshot: &Snapshot,
+    rules_hash: u64,
+    journals: &[VolumeJournal],
+) -> Result<(), CoreError> {
     let Some(path) = cache_path() else {
         return Ok(());
     };
     // Deltas are folded in so the cache always holds a compact base
     let compacted = snapshot.compacted();
-    save_to(&path, &compacted, rules_hash, journal)
+    save_to(&path, &compacted, rules_hash, journals)
 }
 
 /// Deletes the cached index files
@@ -71,7 +80,10 @@ pub fn clear() -> Result<(), CoreError> {
     Ok(())
 }
 
-fn load_from(path: &Path, rules_hash: u64) -> Result<Option<(Snapshot, JournalState)>, CoreError> {
+fn load_from(
+    path: &Path,
+    rules_hash: u64,
+) -> Result<Option<(Snapshot, Vec<VolumeJournal>)>, CoreError> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -108,14 +120,32 @@ fn load_from(path: &Path, rules_hash: u64) -> Result<Option<(Snapshot, JournalSt
     if stored_hash != rules_hash {
         return Err(CoreError::InvalidCache("exclusion rules changed"));
     }
-    let journal = JournalState {
-        journal_id: reader
+    let journal_count = reader
+        .u32()
+        .ok_or(CoreError::InvalidCache("missing journal count"))? as usize;
+    if journal_count > MAX_JOURNALS {
+        return Err(CoreError::InvalidCache("too many journal entries"));
+    }
+    let mut journals = Vec::with_capacity(journal_count);
+    for _ in 0..journal_count {
+        let letter = reader
+            .u16()
+            .and_then(|code| char::from_u32(u32::from(code)))
+            .ok_or(CoreError::InvalidCache("invalid journal letter"))?;
+        let journal_id = reader
             .u64()
-            .ok_or(CoreError::InvalidCache("missing journal id"))?,
-        next_usn: reader
+            .ok_or(CoreError::InvalidCache("missing journal id"))?;
+        let next_usn = reader
             .i64()
-            .ok_or(CoreError::InvalidCache("missing next usn"))?,
-    };
+            .ok_or(CoreError::InvalidCache("missing next usn"))?;
+        journals.push(VolumeJournal {
+            letter,
+            state: JournalState {
+                journal_id,
+                next_usn,
+            },
+        });
+    }
     let segment_count = reader
         .u32()
         .ok_or(CoreError::InvalidCache("missing segment count"))? as usize;
@@ -143,14 +173,14 @@ fn load_from(path: &Path, rules_hash: u64) -> Result<Option<(Snapshot, JournalSt
         );
         snapshot.push(std::sync::Arc::new(segment));
     }
-    Ok(Some((snapshot, journal)))
+    Ok(Some((snapshot, journals)))
 }
 
 fn save_to(
     path: &Path,
     snapshot: &Snapshot,
     rules_hash: u64,
-    journal: JournalState,
+    journals: &[VolumeJournal],
 ) -> Result<(), CoreError> {
     let Some(parent) = path.parent() else {
         return Ok(());
@@ -161,8 +191,13 @@ fn save_to(
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
     out.extend_from_slice(&rules_hash.to_le_bytes());
-    out.extend_from_slice(&journal.journal_id.to_le_bytes());
-    out.extend_from_slice(&journal.next_usn.to_le_bytes());
+    let journals = &journals[..journals.len().min(MAX_JOURNALS)];
+    out.extend_from_slice(&(journals.len() as u32).to_le_bytes());
+    for journal in journals {
+        out.extend_from_slice(&(journal.letter as u16).to_le_bytes());
+        out.extend_from_slice(&journal.state.journal_id.to_le_bytes());
+        out.extend_from_slice(&journal.state.next_usn.to_le_bytes());
+    }
     out.extend_from_slice(&(snapshot.segments().len().min(u32::MAX as usize) as u32).to_le_bytes());
     for segment in snapshot.segments() {
         write_segment(&mut out, segment);
@@ -261,6 +296,11 @@ impl<'a> Reader<'a> {
 
     fn u8(&mut self) -> Option<u8> {
         Some(*self.bytes(1)?.first()?)
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        let chunk = self.bytes(2)?;
+        Some(u16::from_le_bytes([chunk[0], chunk[1]]))
     }
 
     fn u32(&mut self) -> Option<u32> {

@@ -123,12 +123,7 @@ pub fn clear_store() -> std::io::Result<()> {
 }
 
 fn path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Local"))
-        })?;
-    Some(base.join("discover").join("frecency.tsv"))
+    crate::identity::local_data_dir().map(|dir| dir.join(crate::identity::FRECENCY_FILE))
 }
 
 fn now_unix() -> u64 {
