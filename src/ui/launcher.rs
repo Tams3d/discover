@@ -22,7 +22,6 @@ pub struct Launcher {
     input: Entity<InputState>,
     index: Arc<Index>,
     index_generation: u64,
-    indexed_rows: usize,
     apps: Arc<AppProvider>,
     frecency: Arc<FrecencyStore>,
     results: Vec<Item>,
@@ -102,7 +101,6 @@ impl Launcher {
                 };
                 this.update(cx, |this, cx| {
                     this.index_generation = this.index.generation();
-                    this.indexed_rows = this.index.load_full().row_count();
                     this.schedule_search(cx);
                 });
             }
@@ -130,7 +128,6 @@ impl Launcher {
             input,
             index,
             index_generation: 0,
-            indexed_rows: 0,
             apps,
             frecency,
             results: Vec::new(),
@@ -289,17 +286,6 @@ impl Launcher {
         self.schedule_search(cx);
     }
 
-    /// One-line message shown when the list is empty
-    fn hint(&self) -> Option<String> {
-        if !self.results.is_empty() || self.status.is_some() {
-            return None;
-        }
-        if self.index.is_indexing() {
-            return Some(format!("Indexing {} files...", self.indexed_rows));
-        }
-        None
-    }
-
     /// Debounces and runs one search; replacing the task cancels the old one
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
         // Dropping the previous task cancels it
@@ -364,9 +350,7 @@ impl Launcher {
     }
 
     fn desired_height(&self) -> f32 {
-        let rows = self.results.len().min(VISIBLE_RESULTS)
-            + usize::from(self.status.is_some())
-            + usize::from(self.hint().is_some());
+        let rows = self.results.len().min(VISIBLE_RESULTS) + usize::from(self.status.is_some());
         ROW_HEIGHT + rows as f32 * RESULT_HEIGHT
     }
 }
@@ -629,19 +613,6 @@ impl Render for Launcher {
                     .whitespace_nowrap()
                     .truncate()
                     .child(status)
-            }))
-            .children(self.hint().map(|hint| {
-                div()
-                    .h(px(RESULT_HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .px(px(20.))
-                    .text_size(px(12.))
-                    .text_color(theme.muted_foreground)
-                    .whitespace_nowrap()
-                    .truncate()
-                    .child(hint)
             }))
             .child(render_results(
                 &self.results,

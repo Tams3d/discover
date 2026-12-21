@@ -523,15 +523,6 @@ impl Snapshot {
         Some(parts.join("\\"))
     }
 
-    /// Number of stored rows, without resolving deltas
-    pub fn row_count(&self) -> usize {
-        self.base
-            .iter()
-            .chain(self.deltas.iter())
-            .map(|segment| segment.len())
-            .sum()
-    }
-
     /// Largest row id across every segment
     pub fn max_key(&self) -> Option<RowId> {
         self.base
