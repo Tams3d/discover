@@ -108,12 +108,30 @@ fn work_items(snapshot: &Snapshot) -> Vec<(&Segment, usize, usize)> {
 }
 
 /// Matches one row against the query tokens
-fn match_row(row: RowRef<'_>, anchor: &memmem::Finder<'_>, rest: &[String]) -> Option<Candidate> {
+///
+/// When the anchor misses, the name is retried with spaces removed so
+/// `myvideos` also matches `my videos`; `scratch` is reused per work item
+fn match_row(
+    row: RowRef<'_>,
+    anchor: &memmem::Finder<'_>,
+    rest: &[String],
+    scratch: &mut Vec<u8>,
+) -> Option<Candidate> {
     let name = row.name_lower_bytes();
-    let offset = anchor.find(name)?;
+    let (haystack, offset) = match anchor.find(name) {
+        Some(offset) => (name, offset),
+        None => {
+            if !name.contains(&b' ') {
+                return None;
+            }
+            compact_into(scratch, name);
+            let offset = anchor.find(scratch.as_slice())?;
+            (scratch.as_slice(), offset)
+        }
+    };
     if !rest
         .iter()
-        .all(|token| memmem::find(name, token.as_bytes()).is_some())
+        .all(|token| memmem::find(haystack, token.as_bytes()).is_some())
     {
         return None;
     }
@@ -137,13 +155,14 @@ fn scan_rows<'a>(
 ) -> Vec<Candidate> {
     let anchor = memmem::Finder::new(tokens.anchor().as_bytes());
     let rest = &tokens.ordered()[1..];
+    let mut scratch = Vec::new();
     let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(limit + 1);
 
     for (position, row) in rows.enumerate() {
         if position % CANCEL_INTERVAL == 0 && is_cancelled(cancel) {
             break;
         }
-        if let Some(candidate) = match_row(row, &anchor, rest) {
+        if let Some(candidate) = match_row(row, &anchor, rest, &mut scratch) {
             best.push(candidate);
             if best.len() > limit {
                 best.pop();
@@ -180,6 +199,11 @@ fn merge(best: &mut BinaryHeap<Candidate>, partial: Vec<Candidate>, limit: usize
             best.pop();
         }
     }
+}
+
+fn compact_into(target: &mut Vec<u8>, name: &[u8]) {
+    target.clear();
+    target.extend(name.iter().copied().filter(|byte| *byte != b' '));
 }
 
 fn is_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {

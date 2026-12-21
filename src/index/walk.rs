@@ -30,7 +30,6 @@ pub fn scan_root(
 ) {
     let stack = Arc::new(Mutex::new(Vec::<(usize, u64)>::new()));
     let buffered = Arc::new(Mutex::new(Vec::<BufferedRow>::new()));
-
     let filter_rules = rules.clone();
     let filter_prefixes = priority_prefixes.to_vec();
     let filter_stack = Arc::clone(&stack);
@@ -52,24 +51,19 @@ pub fn scan_root(
             let entry_path = entry.path().to_string_lossy().into_owned();
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-            let attributes = entry_attributes(entry);
+            let info = entry_info(entry);
             let priority = root_priority || is_priority_path(&entry_path, &filter_prefixes);
-            match filter_rules.decide(&entry_path, &name, is_dir, attributes, priority) {
+
+            match filter_rules.decide(&entry_path, &name, is_dir, info.attributes, priority) {
+                // Never descend into junctions or symlinked directories:
+                // their contents are indexed under the real path
+                Decision::Keep if is_dir && info.is_reparse => {
+                    push_pruned_row(&filter_stack, &filter_buffered, entry, entry_path, name);
+                    false
+                }
                 Decision::Keep => true,
                 Decision::Prune => {
-                    let parent = {
-                        let stack = lock(&filter_stack);
-                        stack
-                            .iter()
-                            .rev()
-                            .find(|(depth, _)| *depth < entry.depth())
-                            .map_or(0, |(_, id)| *id)
-                    };
-                    lock(&filter_buffered).push(BufferedRow {
-                        parent,
-                        name,
-                        path: entry_path,
-                    });
+                    push_pruned_row(&filter_stack, &filter_buffered, entry, entry_path, name);
                     false
                 }
                 Decision::Drop => false,
@@ -142,28 +136,56 @@ pub fn scan_root(
     index.publish(builder.finish());
 }
 
+/// Metadata a walk decision needs
+#[derive(Default)]
+struct EntryInfo {
+    attributes: Attributes,
+    /// Junction, symlink or other reparse point
+    is_reparse: bool,
+}
+
 #[cfg(windows)]
-fn entry_attributes(entry: &ignore::DirEntry) -> Attributes {
+fn entry_info(entry: &ignore::DirEntry) -> EntryInfo {
     use std::os::windows::fs::MetadataExt;
 
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+    };
 
     match entry.metadata() {
         Ok(meta) => {
             let attributes = meta.file_attributes();
-            Attributes {
-                hidden: attributes & FILE_ATTRIBUTE_HIDDEN != 0,
-                system: attributes & FILE_ATTRIBUTE_SYSTEM != 0,
+            EntryInfo {
+                attributes: Attributes {
+                    hidden: attributes & FILE_ATTRIBUTE_HIDDEN != 0,
+                    system: attributes & FILE_ATTRIBUTE_SYSTEM != 0,
+                },
+                is_reparse: attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
             }
         }
         Err(err) => {
-            tracing::debug!(%err, path = %entry.path().display(), "failed to read entry attributes");
-            Attributes::default()
+            tracing::debug!(%err, path = %entry.path().display(), "failed to read entry metadata");
+            EntryInfo::default()
         }
     }
 }
 
 #[cfg(not(windows))]
-fn entry_attributes(_entry: &ignore::DirEntry) -> Attributes {
-    Attributes::default()
+fn entry_info(_entry: &ignore::DirEntry) -> EntryInfo {
+    EntryInfo::default()
+}
+
+fn push_pruned_row(
+    stack: &Mutex<Vec<(usize, u64)>>,
+    buffered: &Mutex<Vec<BufferedRow>>,
+    entry: &ignore::DirEntry,
+    path: String,
+    name: String,
+) {
+    let parent = lock(stack)
+        .iter()
+        .rev()
+        .find(|(depth, _)| *depth < entry.depth())
+        .map_or(0, |(_, id)| *id);
+    lock(buffered).push(BufferedRow { parent, name, path });
 }

@@ -39,6 +39,16 @@ fn ranks_priority_then_prefix_then_substring() {
 }
 
 #[test]
+fn matches_across_spaces_in_names() {
+    let index = snapshot(&[("My Videos", false), ("MyDocuments", false)]);
+
+    // Query without the space still matches the spaced name
+    assert_eq!(search_snapshot(&index, "myvideos", 8, None).len(), 1);
+    // Spaced query matches the unspaced name through its tokens
+    assert_eq!(search_snapshot(&index, "my documents", 8, None).len(), 1);
+}
+
+#[test]
 fn respects_the_limit_and_ignores_empty_queries() {
     let index = snapshot(&[("alpha.txt", false), ("beta.txt", false)]);
     assert_eq!(search_snapshot(&index, "txt", 1, None).len(), 1);

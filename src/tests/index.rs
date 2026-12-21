@@ -248,6 +248,39 @@ fn five_million_rows_fit_the_memory_budget() {
 }
 
 #[test]
+fn walker_indexes_a_junctioned_directory_once() {
+    let dir = std::env::temp_dir().join(format!("discover-junction-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let real = dir.join("real");
+    let link = dir.join("link");
+    std::fs::create_dir_all(&real).expect("create real dir");
+    std::fs::write(real.join("hello.txt"), "").expect("write file");
+
+    let created = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&real)
+        .status();
+    if !created.is_ok_and(|status| status.success()) {
+        // Junctions are unavailable in this environment; nothing to assert
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let index = Arc::new(Index::new());
+    walk::scan_root(&dir, false, &rules(), &[], &index);
+    let snapshot = index.load_full();
+    let occurrences = snapshot
+        .iter()
+        .filter(|row| row.name() == "hello.txt")
+        .count();
+    assert_eq!(occurrences, 1, "junction content must not be indexed twice");
+
+    let _ = std::fs::remove_dir(&link);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn priority_directories_are_never_excluded() {
     let prefixes = vec!["c:\\users\\me\\documents".to_owned()];
     let snapshot = snapshot_of(

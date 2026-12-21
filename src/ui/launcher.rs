@@ -359,6 +359,9 @@ fn compute_results(
     }
 
     items.sort_by(|a, b| b.score.total_cmp(&a.score));
+    // The same path can be reached twice (junctions, overlapping sources)
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|item| seen.insert(item.id.clone()));
     items.truncate(MAX_RESULTS);
     items
 }
@@ -446,29 +449,51 @@ fn shell_open(path: &str) {
             SW_SHOWNORMAL,
         )
     } as isize;
-    if code <= 32 {
-        let err = AppError::Shell(code as i32);
-        tracing::error!(%err, path, "failed to open path");
-    }
 
     // S_FALSE (1) still requires a matching CoUninitialize
     if hr >= 0 {
         // SAFETY: balances the successful CoInitializeEx above
         unsafe { CoUninitialize() };
     }
+
+    if code > 32 {
+        return;
+    }
+
+    // Explorer resolves shortcuts natively; the direct shell call can be
+    // denied for them (observed for Start Menu .lnk files)
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".lnk") || lower.ends_with(".url") {
+        match std::process::Command::new(explorer_path())
+            .arg(path)
+            .spawn()
+        {
+            Ok(_) => return,
+            Err(err) => tracing::error!(%err, path, "Explorer fallback failed"),
+        }
+    }
+    let err = AppError::Shell(code as i32);
+    tracing::error!(%err, path, "failed to open path");
+}
+
+/// Absolute Explorer path, never resolved through PATH
+#[cfg(target_os = "windows")]
+fn explorer_path() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("explorer.exe")
 }
 
 #[cfg(target_os = "windows")]
 fn reveal_in_folder(path: &std::path::Path) {
     use std::os::windows::process::CommandExt;
 
-    // Absolute path: never resolve Explorer through PATH (binary planting)
-    let explorer = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-        .join("explorer.exe");
     let arg = format!("/select,\"{}\"", path.display());
-    if let Err(err) = std::process::Command::new(explorer).raw_arg(arg).spawn() {
+    if let Err(err) = std::process::Command::new(explorer_path())
+        .raw_arg(arg)
+        .spawn()
+    {
         tracing::error!(%err, path = %path.display(), "failed to reveal path in Explorer");
     }
 }
