@@ -109,6 +109,19 @@ impl FrecencyStore {
     }
 }
 
+/// Deletes the persisted launch history
+pub fn clear_store() -> std::io::Result<()> {
+    let Some(path) = path() else {
+        return Ok(());
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => tracing::info!(path = %path.display(), "removed the frecency store"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    Ok(())
+}
+
 fn path() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)

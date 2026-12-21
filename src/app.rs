@@ -21,6 +21,9 @@ enum LauncherSignal {
     Show,
     OpenData,
     ViewLogs,
+    ClearCache,
+    ClearFrecency,
+    ClearLogs,
     Quit,
 }
 
@@ -50,6 +53,9 @@ pub fn run() {
                 crate::tray::TrayCommand::Show => LauncherSignal::Show,
                 crate::tray::TrayCommand::OpenData => LauncherSignal::OpenData,
                 crate::tray::TrayCommand::ViewLogs => LauncherSignal::ViewLogs,
+                crate::tray::TrayCommand::ClearCache => LauncherSignal::ClearCache,
+                crate::tray::TrayCommand::ClearFrecency => LauncherSignal::ClearFrecency,
+                crate::tray::TrayCommand::ClearLogs => LauncherSignal::ClearLogs,
                 crate::tray::TrayCommand::Quit => LauncherSignal::Quit,
             };
             if signals.send_blocking(signal).is_err() {
@@ -200,6 +206,21 @@ fn spawn_toggle_listener(
                 }
                 LauncherSignal::OpenData => open_folder(&data_directory()),
                 LauncherSignal::ViewLogs => open_folder(&crate::logging::log_directory()),
+                LauncherSignal::ClearCache => match crate::cache::clear() {
+                    Ok(()) => tracing::info!("index cache cleared"),
+                    Err(err) => tracing::error!(%err, "failed to clear the index cache"),
+                },
+                LauncherSignal::ClearLogs => clear_old_logs(),
+                LauncherSignal::ClearFrecency => {
+                    match crate::providers::frecency::clear_store() {
+                        Ok(()) => tracing::info!("frecency store cleared"),
+                        Err(err) => tracing::error!(%err, "failed to clear the frecency store"),
+                    }
+                    // The running launcher keeps using the old ranking otherwise
+                    cx.update(|cx| {
+                        launcher.update(cx, |launcher, cx| launcher.clear_frecency(cx));
+                    });
+                }
                 LauncherSignal::Quit => {
                     cx.update(|cx| cx.quit());
                     break;
@@ -208,6 +229,35 @@ fn spawn_toggle_listener(
         }
     })
     .detach();
+}
+
+/// Deletes rotated logs, keeping the file the appender is writing to
+fn clear_old_logs() {
+    let directory = crate::logging::log_directory();
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::error!(%err, path = %directory.display(), "failed to read the log directory");
+            return;
+        }
+    };
+    let mut files = entries
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .collect::<Vec<_>>();
+    // The newest file is the one currently held open
+    files.sort_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok());
+
+    let mut removed = 0usize;
+    for entry in files.iter().rev().skip(1) {
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(err) => {
+                tracing::error!(%err, path = %entry.path().display(), "failed to remove a log file");
+            }
+        }
+    }
+    tracing::info!(removed, "cleared old log files");
 }
 
 /// Application data directory (`%LOCALAPPDATA%\discover`)

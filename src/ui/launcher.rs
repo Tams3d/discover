@@ -181,6 +181,12 @@ impl Launcher {
         frecency.save();
     }
 
+    /// Drops the in-memory launch history after the store was deleted
+    pub(crate) fn clear_frecency(&mut self, cx: &mut Context<Self>) {
+        self.frecency = Arc::new(FrecencyStore::default());
+        self.schedule_search(cx);
+    }
+
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut App) {
         self.select(index);
         let Some(item) = self.selected_item().cloned() else {

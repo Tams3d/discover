@@ -52,6 +52,21 @@ pub fn save(snapshot: &Snapshot, rules_hash: u64, journal: JournalState) -> Resu
     save_to(&path, &compacted, rules_hash, journal)
 }
 
+/// Deletes the cached index files
+pub fn clear() -> Result<(), CoreError> {
+    let Some(path) = cache_path() else {
+        return Ok(());
+    };
+    for target in [path.clone(), path.with_extension("bin.tmp")] {
+        match std::fs::remove_file(&target) {
+            Ok(()) => tracing::info!(path = %target.display(), "removed a cached index file"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 fn load_from(path: &Path, rules_hash: u64) -> Result<Option<(Snapshot, JournalState)>, CoreError> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,

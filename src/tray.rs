@@ -10,6 +10,9 @@ pub enum TrayCommand {
     Show,
     OpenData,
     ViewLogs,
+    ClearCache,
+    ClearFrecency,
+    ClearLogs,
     Quit,
 }
 
@@ -35,13 +38,21 @@ mod imp {
     const WM_TRAY: u32 = WM_APP + 1;
     const ICON_ID: u32 = 1;
 
-    /// Menu entries in display order
-    const MENU_ITEMS: &[(&str, TrayCommand)] = &[
-        ("Show launcher", TrayCommand::Show),
-        ("Open data folder", TrayCommand::OpenData),
-        ("View logs", TrayCommand::ViewLogs),
-        ("Quit", TrayCommand::Quit),
-    ];
+    /// Menu entries in display order. Development builds get extra tools
+    fn menu_items() -> Vec<(&'static str, TrayCommand)> {
+        let mut items = vec![
+            ("Show launcher", TrayCommand::Show),
+            ("Open data folder", TrayCommand::OpenData),
+            ("View logs", TrayCommand::ViewLogs),
+        ];
+        if cfg!(debug_assertions) {
+            items.push(("Clear index cache", TrayCommand::ClearCache));
+            items.push(("Clear frecency", TrayCommand::ClearFrecency));
+            items.push(("Clear old logs", TrayCommand::ClearLogs));
+        }
+        items.push(("Quit", TrayCommand::Quit));
+        items
+    }
 
     static COMMANDS: OnceLock<async_channel::Sender<TrayCommand>> = OnceLock::new();
 
@@ -178,9 +189,10 @@ mod imp {
             tracing::error!("failed to create the tray menu");
             return;
         }
-        for (position, (label, _)) in MENU_ITEMS.iter().enumerate() {
+        let items = menu_items();
+        for (position, (label, _)) in items.iter().enumerate() {
             // Separator before the last item (Quit)
-            if position + 1 == MENU_ITEMS.len() {
+            if position + 1 == items.len() {
                 // SAFETY: menu is valid; a separator needs no text
                 unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) };
             }
@@ -215,7 +227,7 @@ mod imp {
         if picked == 0 {
             return;
         }
-        if let Some((_, command)) = MENU_ITEMS.get(picked as usize - 1) {
+        if let Some((_, command)) = items.get(picked as usize - 1) {
             forward(*command);
         }
     }
