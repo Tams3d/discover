@@ -1,12 +1,17 @@
 use std::path::PathBuf;
 
+mod packaged;
+
 use super::{Action, CancelToken, Item, ItemId, Provider, Query};
 
 #[derive(Clone, Debug)]
 struct AppEntry {
     name: String,
     name_lower: String,
-    path: String,
+    /// Target handed to the shell when launching
+    launch: String,
+    /// Line shown under the name
+    subtitle: String,
 }
 
 #[derive(Debug, Default)]
@@ -39,16 +44,20 @@ impl Provider for AppProvider {
             if score <= 0.0 {
                 continue;
             }
+            // Packaged apps have no file to reveal, only a shell target
+            let mut actions = vec![
+                Action::Open(app.launch.clone()),
+                Action::CopyText(app.launch.clone()),
+            ];
+            if !app.launch.starts_with("shell:") {
+                actions.insert(1, Action::RevealInFolder(PathBuf::from(&app.launch)));
+            }
             out.push(Item {
-                id: ItemId(format!("app:{}", app.path)),
+                id: ItemId(format!("app:{}", app.launch)),
                 title: app.name.clone(),
-                subtitle: Some(app.path.clone()),
+                subtitle: Some(app.subtitle.clone()),
                 score,
-                actions: vec![
-                    Action::Open(app.path.clone()),
-                    Action::RevealInFolder(PathBuf::from(&app.path)),
-                    Action::CopyText(app.path.clone()),
-                ],
+                actions,
             });
         }
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -136,14 +145,24 @@ fn scan_apps() -> Vec<AppEntry> {
                 continue;
             };
             let name = stem.to_owned();
+            let path = path.to_string_lossy().into_owned();
             apps.push(AppEntry {
                 name_lower: name.to_lowercase(),
                 name,
-                path: path.to_string_lossy().into_owned(),
+                subtitle: path.clone(),
+                launch: path,
             });
         }
     }
+
+    #[cfg(windows)]
+    packaged::scan_packaged_apps(&mut apps);
+
     apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
-    apps.dedup_by(|a, b| a.name_lower == b.name_lower && a.path == b.path);
+    apps.dedup_by(|a, b| a.name_lower == b.name_lower && a.launch == b.launch);
     apps
 }
+
+#[cfg(test)]
+#[path = "../../tests/apps.rs"]
+mod tests;

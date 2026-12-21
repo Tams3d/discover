@@ -1,3 +1,10 @@
+mod actions;
+mod query;
+
+pub(crate) use actions::open_path;
+use actions::{open_item, reveal_in_folder};
+use query::compute_results;
+
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -8,13 +15,11 @@ use gpui_kit::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::error::AppError;
-use crate::index::{self, Index, Snapshot};
+use crate::index::{self, Index};
 use crate::layout::{RESULT_HEIGHT, ROW_HEIGHT, VISIBLE_RESULTS, WINDOW_WIDTH};
 use crate::providers::apps::AppProvider;
 use crate::providers::frecency::FrecencyStore;
-use crate::providers::{Action, CancelToken, Item, ItemId, Provider, Query};
-use crate::search;
+use crate::providers::{Action, Item, ItemId};
 use crate::ui::results::render_results;
 
 /// Search bar view for the launcher window
@@ -360,232 +365,6 @@ impl Launcher {
         ROW_HEIGHT + rows as f32 * RESULT_HEIGHT
     }
 }
-
-/// File search as a provider over the current snapshot
-struct FileProvider {
-    snapshot: Arc<Snapshot>,
-    limit: usize,
-    generation: Arc<AtomicU64>,
-    expected: u64,
-}
-
-impl Provider for FileProvider {
-    fn id(&self) -> &'static str {
-        "files"
-    }
-
-    fn triggers(&self) -> &'static [&'static str] {
-        &["f", "/"]
-    }
-
-    fn query(&self, q: &Query, _cancel: &CancelToken) -> Vec<Item> {
-        search::search_snapshot(
-            &self.snapshot,
-            &q.text,
-            self.limit,
-            Some((self.generation.as_ref(), self.expected)),
-        )
-        .into_iter()
-        .filter_map(|id| {
-            let row = self.snapshot.row(id)?;
-            let path = self
-                .snapshot
-                .path(id)
-                .unwrap_or_else(|| row.name().to_owned());
-            Some(file_item(&path, row.name(), row.flags().is_directory()))
-        })
-        .collect()
-    }
-}
-
-/// Merges provider hits into one ranked list
-fn compute_results(
-    snapshot: Arc<Snapshot>,
-    query: String,
-    apps: Arc<AppProvider>,
-    frecency: Arc<FrecencyStore>,
-    current: Arc<AtomicU64>,
-    generation: u64,
-    limit: usize,
-) -> Vec<Item> {
-    let files = FileProvider {
-        snapshot,
-        limit,
-        generation: Arc::clone(&current),
-        expected: generation,
-    };
-    let providers: [&dyn Provider; 2] = [apps.as_ref(), &files];
-    let parsed = Query::parse(query, |token| {
-        providers.iter().any(|provider| {
-            provider
-                .triggers()
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(token))
-        })
-    });
-
-    let cancel = CancelToken::default();
-    let mut items = Vec::new();
-    for provider in providers {
-        if !provider.accepts(&parsed) {
-            continue;
-        }
-        items.extend(provider.query(&parsed, &cancel));
-    }
-
-    for item in &mut items {
-        item.score *= frecency.boost(&item.id.0);
-    }
-
-    items.sort_by(|a, b| b.score.total_cmp(&a.score));
-    // The same path can be reached twice (junctions, overlapping sources)
-    let mut seen = std::collections::HashSet::new();
-    items.retain(|item| seen.insert(item.id.clone()));
-    items.truncate(limit);
-    items
-}
-
-fn file_item(path: &str, name: &str, is_dir: bool) -> Item {
-    Item {
-        id: ItemId(format!("file:{path}")),
-        title: name.to_owned(),
-        subtitle: Some(display_path(path, is_dir).into_owned()),
-        score: if is_dir { 8.0 } else { 10.0 },
-        actions: vec![
-            Action::Open(path.to_owned()),
-            Action::RevealInFolder(std::path::PathBuf::from(path)),
-            Action::CopyText(path.to_owned()),
-        ],
-    }
-}
-
-/// Marks directories with a trailing separator in the displayed path
-fn display_path(path: &str, is_dir: bool) -> std::borrow::Cow<'_, str> {
-    if is_dir && !path.ends_with('\\') {
-        std::borrow::Cow::Owned(format!("{path}\\"))
-    } else {
-        std::borrow::Cow::Borrowed(path)
-    }
-}
-
-fn open_item(item: &Item, cx: &mut App) {
-    let Some(action) = item.actions.first() else {
-        return;
-    };
-    dispatch_action(action, cx);
-}
-
-fn dispatch_action(action: &Action, cx: &mut App) {
-    match action {
-        Action::Open(path) => open_path(path),
-        Action::RevealInFolder(path) => reveal_in_folder(path),
-        Action::CopyText(text) => {
-            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn open_path(path: &str) {
-    let path = path.to_owned();
-    // ShellExecuteW may pump the shell's message loop. Doing that inside a GPUI
-    // event handler re-enters the app while it is borrowed, which aborts the
-    // process. Hand the call to a worker thread instead
-    std::thread::spawn(move || shell_open(&path));
-}
-
-#[cfg(target_os = "windows")]
-fn shell_open(path: &str) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
-    };
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    // SAFETY: COM is initialised once on this worker thread and balanced below
-    let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-    if hr < 0 {
-        tracing::warn!(hr, "failed to initialize COM before opening a path");
-    }
-
-    let op: Vec<u16> = std::ffi::OsStr::new("open")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let path_w: Vec<u16> = std::ffi::OsStr::new(path)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    // SAFETY: all strings are NUL-terminated UTF-16 buffers that outlive the call
-    let code = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            op.as_ptr(),
-            path_w.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    } as isize;
-
-    // S_FALSE (1) still requires a matching CoUninitialize
-    if hr >= 0 {
-        // SAFETY: balances the successful CoInitializeEx above
-        unsafe { CoUninitialize() };
-    }
-
-    if code > 32 {
-        return;
-    }
-
-    // Explorer resolves shortcuts natively; the direct shell call can be
-    // denied for them (observed for Start Menu .lnk files)
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".lnk") || lower.ends_with(".url") {
-        match std::process::Command::new(explorer_path())
-            .arg(path)
-            .spawn()
-        {
-            Ok(_) => return,
-            Err(err) => tracing::error!(%err, path, "Explorer fallback failed"),
-        }
-    }
-    let err = AppError::Shell(code as i32);
-    tracing::error!(%err, path, "failed to open path");
-}
-
-/// Absolute Explorer path, never resolved through PATH
-#[cfg(target_os = "windows")]
-fn explorer_path() -> std::path::PathBuf {
-    std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-        .join("explorer.exe")
-}
-
-#[cfg(target_os = "windows")]
-fn reveal_in_folder(path: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
-
-    let arg = format!("/select,\"{}\"", path.display());
-    if let Err(err) = std::process::Command::new(explorer_path())
-        .raw_arg(arg)
-        .spawn()
-    {
-        tracing::error!(%err, path = %path.display(), "failed to reveal path in Explorer");
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn open_path(_path: &str) {}
-
-#[cfg(not(target_os = "windows"))]
-fn reveal_in_folder(_path: &std::path::Path) {}
-
-#[cfg(test)]
-#[path = "../tests/launcher.rs"]
-mod tests;
 
 impl Render for Launcher {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
