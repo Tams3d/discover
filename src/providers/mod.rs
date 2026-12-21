@@ -38,7 +38,6 @@ pub struct Item {
     pub title: String,
     pub subtitle: Option<String>,
     pub score: f32,
-    #[allow(dead_code)]
     pub actions: Vec<Action>,
 }
 

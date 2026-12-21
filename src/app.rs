@@ -183,7 +183,6 @@ fn set_launcher_visible(
 }
 
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
 pub(crate) fn hide_window(window: &Window) {
     set_window_visibility(window, false);
 }

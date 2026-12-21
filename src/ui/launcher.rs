@@ -1,12 +1,16 @@
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Entity, IntoElement, Render, Window, div, px, size};
+use gpui_kit::{
+    App, Context, Entity, IntoElement, KeyDownEvent, Render, ScrollHandle, Window, div, px, size,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
-use crate::config::{MAX_RESULTS, RESULT_HEIGHT, ROW_HEIGHT, SEARCH_DEBOUNCE, WINDOW_WIDTH};
+use crate::config::{
+    MAX_RESULTS, RESULT_HEIGHT, ROW_HEIGHT, SEARCH_DEBOUNCE, VISIBLE_RESULTS, WINDOW_WIDTH,
+};
 use crate::error::AppError;
 use crate::index::{self, Index, Snapshot};
 use crate::providers::apps::AppProvider;
@@ -44,6 +48,7 @@ pub struct Launcher {
     search_due_at: Option<Instant>,
     last_window_height: f32,
     visible: bool,
+    scroll_handle: ScrollHandle,
     search_generation: Arc<AtomicU64>,
 }
 
@@ -109,7 +114,8 @@ impl Launcher {
                             this.selected = 0;
                         } else if response.query == current_query {
                             this.results = response.results;
-                            this.selected = this.selected.min(this.results.len().saturating_sub(1));
+                            this.selected = 0;
+                            this.scroll_handle.scroll_to_item(0);
                         }
                         this.pending_search = false;
                         should_notify = true;
@@ -139,6 +145,7 @@ impl Launcher {
             search_due_at: None,
             last_window_height: ROW_HEIGHT,
             visible: false,
+            scroll_handle: ScrollHandle::new(),
             search_generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -156,27 +163,71 @@ impl Launcher {
         self.input.update(cx, |state, cx| state.focus(window, cx));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn move_selection(&mut self, delta: isize) {
         if self.results.is_empty() {
             self.selected = 0;
             return;
         }
         let len = self.results.len() as isize;
-        let next = (self.selected as isize + delta).clamp(0, len - 1);
+        let next = (self.selected as isize + delta).rem_euclid(len);
         self.selected = next as usize;
+        self.scroll_handle.scroll_to_item(self.selected);
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn selected_item(&self) -> Option<Item> {
-        self.results.get(self.selected).cloned()
+    pub(crate) fn select(&mut self, index: usize) {
+        if index < self.results.len() {
+            self.selected = index;
+            self.scroll_handle.scroll_to_item(index);
+        }
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn selected_item(&self) -> Option<&Item> {
+        self.results.get(self.selected)
+    }
+
     pub(crate) fn record_launch(&mut self, id: &ItemId) {
         let frecency = Arc::make_mut(&mut self.frecency);
         frecency.record_launch(&id.0);
         frecency.save();
+    }
+
+    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut App) {
+        self.select(index);
+        let Some(item) = self.selected_item().cloned() else {
+            return;
+        };
+        self.record_launch(&item.id);
+        open_item(&item);
+
+        // Consume the query: the launcher starts fresh next time it is shown.
+        self.input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.results.clear();
+        self.selected = 0;
+
+        self.hide(window);
+    }
+
+    fn reveal_selected(&mut self) {
+        let Some(item) = self.selected_item() else {
+            return;
+        };
+        if let Some(Action::RevealInFolder(path)) = item
+            .actions
+            .iter()
+            .find(|action| matches!(action, Action::RevealInFolder(_)))
+        {
+            reveal_in_folder(path);
+        }
+    }
+
+    fn hide(&mut self, window: &mut Window) {
+        self.visible = false;
+        #[cfg(target_os = "windows")]
+        crate::app::hide_window(window);
+        #[cfg(not(target_os = "windows"))]
+        let _ = window;
     }
 
     fn on_query_change(&mut self, cx: &mut Context<Self>) {
@@ -288,7 +339,6 @@ fn file_item(path: &str, name: &str, is_dir: bool) -> Item {
     }
 }
 
-#[allow(dead_code)]
 fn open_item(item: &Item) {
     let Some(action) = item.actions.first() else {
         return;
@@ -296,7 +346,6 @@ fn open_item(item: &Item) {
     dispatch_action(action);
 }
 
-#[allow(dead_code)]
 fn dispatch_action(action: &Action) {
     match action {
         Action::Open(path) => open_path(path),
@@ -306,9 +355,28 @@ fn dispatch_action(action: &Action) {
 
 #[cfg(target_os = "windows")]
 fn open_path(path: &str) {
+    let path = path.to_owned();
+    // ShellExecuteW may pump the shell's message loop. Doing that inside a GPUI
+    // event handler re-enters the app while it is borrowed, which aborts the
+    // process. Hand the call to a worker thread instead.
+    std::thread::spawn(move || shell_open(&path));
+}
+
+#[cfg(target_os = "windows")]
+fn shell_open(path: &str) {
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+    };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // SAFETY: COM is initialized once on this worker thread and balanced below.
+    let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    if hr < 0 {
+        tracing::warn!(hr, "failed to initialize COM before opening a path");
+    }
+
     let op: Vec<u16> = std::ffi::OsStr::new("open")
         .encode_wide()
         .chain(Some(0))
@@ -331,6 +399,12 @@ fn open_path(path: &str) {
     if code <= 32 {
         let err = AppError::Shell(code as i32);
         tracing::error!(%err, path, "failed to open path");
+    }
+
+    // S_FALSE (1) still requires a matching CoUninitialize.
+    if hr >= 0 {
+        // SAFETY: balances the successful CoInitializeEx above.
+        unsafe { CoUninitialize() };
     }
 }
 
@@ -356,7 +430,8 @@ fn reveal_in_folder(_path: &std::path::Path) {}
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let desired_height = ROW_HEIGHT + (self.results.len() as f32 * RESULT_HEIGHT);
+        let visible_rows = self.results.len().min(VISIBLE_RESULTS);
+        let desired_height = ROW_HEIGHT + visible_rows as f32 * RESULT_HEIGHT;
         if (self.last_window_height - desired_height).abs() > f32::EPSILON {
             self.last_window_height = desired_height;
             window.resize(size(px(WINDOW_WIDTH), px(desired_height)));
@@ -367,6 +442,36 @@ impl Render for Launcher {
             .flex()
             .flex_col()
             .bg(theme.background)
+            // Captured before the focused input sees the key, so arrows and
+            // enter drive the selection instead of the text cursor.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let control = event.keystroke.modifiers.control;
+                match event.keystroke.key.as_str() {
+                    "up" => {
+                        this.move_selection(-1);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "down" => {
+                        this.move_selection(1);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "escape" => {
+                        this.hide(window);
+                        cx.stop_propagation();
+                    }
+                    "enter" if control => {
+                        this.reveal_selected();
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        this.activate(this.selected, window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
             .child(
                 div()
                     .h(px(ROW_HEIGHT))
@@ -388,12 +493,13 @@ impl Render for Launcher {
                             .text_color(theme.foreground),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(render_results(&self.results, self.selected, cx)),
-            )
+            .child(render_results(
+                &self.results,
+                self.selected,
+                &self.scroll_handle,
+                cx,
+                |this, index| this.select(index),
+                |this, index, window, cx| this.activate(index, window, cx),
+            ))
     }
 }

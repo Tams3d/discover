@@ -54,7 +54,7 @@ impl Provider for AppProvider {
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        out.truncate(8);
+        out.truncate(crate::config::MAX_RESULTS);
         out
     }
 }

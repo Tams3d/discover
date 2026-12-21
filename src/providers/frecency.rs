@@ -49,7 +49,6 @@ impl FrecencyStore {
         Self { entries }
     }
 
-    #[allow(dead_code)]
     pub fn save(&self) {
         let Some(path) = path() else {
             tracing::debug!("no data directory available for the frecency store");
@@ -81,7 +80,6 @@ impl FrecencyStore {
         }
     }
 
-    #[allow(dead_code)]
     pub fn record_launch(&mut self, id: &str) {
         let now = now_unix();
         let entry = self.entries.entry(id.to_owned()).or_default();

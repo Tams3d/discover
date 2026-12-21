@@ -1,41 +1,79 @@
-﻿use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::*;
-use gpui_kit::{App, IntoElement, div, px};
+use gpui_kit::{
+    App, Context, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle,
+    StatefulInteractiveElement, Window, div, px,
+};
 
 use crate::config::RESULT_HEIGHT;
-
 use crate::providers::Item;
 
-pub fn render_results(results: &[Item], selected: usize, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
+/// Renders the scrollable result list. Rows are direct children of the scroll
+/// container so `ScrollHandle::scroll_to_item` can target them by index.
+pub fn render_results<V: 'static>(
+    results: &[Item],
+    selected: usize,
+    scroll_handle: &ScrollHandle,
+    cx: &Context<V>,
+    on_hover: impl Fn(&mut V, usize) + Clone + 'static,
+    on_activate: impl Fn(&mut V, usize, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let selection = cx.theme().selection;
+    let foreground = cx.theme().foreground;
+    let muted = cx.theme().muted_foreground;
 
     div()
+        .id("results-scroll")
         .flex()
         .flex_col()
+        .flex_1()
+        .min_h_0()
         .w_full()
-        .children(results.iter().enumerate().map(|(index, entry)| {
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle)
+        .children(results.iter().enumerate().map(move |(index, entry)| {
             let is_selected = index == selected;
+            let hover = on_hover.clone();
+            let activate = on_activate.clone();
             div()
                 .h(px(RESULT_HEIGHT))
+                .flex_none()
                 .flex()
                 .items_center()
                 .px(px(20.))
-                .when(is_selected, |d| d.bg(theme.selection))
+                .when(is_selected, |row| row.bg(selection))
+                .on_mouse_move(cx.listener(move |view, _: &MouseMoveEvent, _, cx| {
+                    hover(view, index);
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, _: &MouseDownEvent, window, cx| {
+                        activate(view, index, window, cx);
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .flex()
                         .flex_col()
+                        .flex_1()
+                        .min_w_0()
                         .overflow_hidden()
                         .child(
                             div()
                                 .text_size(px(14.))
-                                .text_color(theme.foreground)
+                                .text_color(foreground)
+                                .whitespace_nowrap()
+                                .truncate()
                                 .child(entry.title.clone()),
                         )
                         .child(
                             div()
                                 .text_size(px(11.))
-                                .text_color(theme.muted_foreground)
+                                .text_color(muted)
+                                .whitespace_nowrap()
+                                .truncate()
                                 .child(entry.subtitle.clone().unwrap_or_default()),
                         ),
                 )
