@@ -9,7 +9,7 @@ struct AppEntry {
     path: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct AppProvider {
     apps: Vec<AppEntry>,
 }

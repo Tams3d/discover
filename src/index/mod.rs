@@ -455,6 +455,7 @@ pub struct Index {
     current: ArcSwap<Snapshot>,
     ids: RowIds,
     generation: AtomicU64,
+    notify: (async_channel::Sender<()>, async_channel::Receiver<()>),
 }
 
 impl Default for Index {
@@ -466,10 +467,28 @@ impl Default for Index {
 impl Index {
     /// Creates an empty index
     pub fn new() -> Self {
+        let (notify, updates) = async_channel::bounded(1);
         Self {
             current: ArcSwap::from_pointee(Snapshot::default()),
             ids: RowIds::new(),
             generation: AtomicU64::new(0),
+            notify: (notify, updates),
+        }
+    }
+
+    /// Receives one ping whenever the index changes
+    pub fn subscribe(&self) -> async_channel::Receiver<()> {
+        self.notify.1.clone()
+    }
+
+    fn ping(&self) {
+        match self.notify.0.try_send(()) {
+            Ok(()) => {}
+            // A full channel already means there is a pending notification
+            Err(async_channel::TrySendError::Full(())) => {}
+            Err(async_channel::TrySendError::Closed(())) => {
+                tracing::debug!("no index subscribers left");
+            }
         }
     }
 
@@ -492,6 +511,7 @@ impl Index {
     pub fn replace(&self, snapshot: Snapshot) {
         self.current.store(Arc::new(snapshot));
         self.generation.fetch_add(1, Ordering::Release);
+        self.ping();
     }
 
     /// Publishes a new segment and bumps the generation
@@ -506,6 +526,7 @@ impl Index {
             Arc::new(next)
         });
         self.generation.fetch_add(1, Ordering::Release);
+        self.ping();
     }
 }
 

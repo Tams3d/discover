@@ -8,6 +8,7 @@ repository = "https://github.com/Tams3d/discover"
 
 [dependencies]
 arc-swap = "1"
+async-channel = "2"
 crc32fast = "1"
 global-hotkey = "0.11.0"
 globset = "0.4"

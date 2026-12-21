@@ -1,5 +1,6 @@
 //! Window, hotkey and visibility management for the launcher
 
+use crate::config::{ROW_HEIGHT, WINDOW_WIDTH};
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
@@ -9,14 +10,9 @@ use gpui_kit::{
     AnyWindowHandle, App, Bounds, Entity, Pixels, Result, Size, Task, Window, WindowBounds,
     WindowKind, WindowOptions, application, assets, init, open_window, point, px, size,
 };
-use std::{sync::mpsc, time::Duration};
-
-use crate::config::{ROW_HEIGHT, WINDOW_WIDTH};
 
 use crate::error::AppError;
 use crate::ui::launcher::Launcher;
-
-const POLL_INTERVAL: Duration = Duration::from_millis(30);
 
 /// Starts the launcher application
 pub fn run() {
@@ -31,8 +27,8 @@ pub fn run() {
     });
 }
 
-fn spawn_hotkey_listener() -> mpsc::Receiver<()> {
-    let (tx, rx) = mpsc::channel();
+fn spawn_hotkey_listener() -> async_channel::Receiver<()> {
+    let (tx, rx) = async_channel::bounded(1);
 
     std::thread::spawn(move || {
         let manager = match GlobalHotKeyManager::new() {
@@ -51,43 +47,59 @@ fn spawn_hotkey_listener() -> mpsc::Receiver<()> {
             return;
         }
 
-        loop {
-            pump_messages();
-
-            while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-                if event.state == HotKeyState::Pressed && tx.send(()).is_err() {
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+            if event.state != HotKeyState::Pressed {
+                return;
+            }
+            match tx.try_send(()) {
+                Ok(()) => {}
+                // A pending press already covers this one
+                Err(async_channel::TrySendError::Full(())) => {}
+                Err(async_channel::TrySendError::Closed(())) => {
                     tracing::debug!("launcher closed the hotkey channel");
-                    return;
                 }
             }
+        }));
 
-            std::thread::sleep(POLL_INTERVAL);
-        }
+        // RegisterHotKey delivers WM_HOTKEY to this thread's queue, so a
+        // blocking message loop is enough - no polling
+        run_message_loop();
     });
 
     rx
 }
 
 #[cfg(target_os = "windows")]
-fn pump_messages() {
+fn run_message_loop() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        DispatchMessageW, GetMessageW, MSG, TranslateMessage,
     };
 
     // SAFETY: zeroed MSG is valid for Win32 message APIs
     let mut msg: MSG = unsafe { std::mem::zeroed() };
-
-    // SAFETY: reads and dispatches queued messages on this thread's message queue
-    unsafe {
-        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            let _ = TranslateMessage(&msg);
+    loop {
+        // SAFETY: reads and dispatches queued messages on this thread's queue
+        let result = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+        if result == -1 {
+            tracing::error!(
+                error = %std::io::Error::last_os_error(),
+                "hotkey message loop failed"
+            );
+            break;
+        }
+        if result == 0 {
+            break;
+        }
+        // SAFETY: msg was filled by GetMessageW
+        unsafe {
+            TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn pump_messages() {}
+fn run_message_loop() {}
 
 fn open_launcher_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<Launcher>)>> {
     let window_size = size(px(WINDOW_WIDTH), px(ROW_HEIGHT));
@@ -121,7 +133,7 @@ fn open_launcher_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<La
 fn spawn_toggle_listener(
     cx: &mut App,
     opening: Task<Result<(AnyWindowHandle, Entity<Launcher>)>>,
-    rx: mpsc::Receiver<()>,
+    rx: async_channel::Receiver<()>,
 ) {
     cx.spawn(async move |cx| {
         let (window_handle, launcher) = match opening.await {
@@ -136,21 +148,11 @@ fn spawn_toggle_listener(
             set_launcher_visible(cx, window_handle, &launcher, false);
         });
 
-        loop {
-            let mut pending_toggle = false;
-
-            while rx.try_recv().is_ok() {
-                pending_toggle = true;
-            }
-
-            if pending_toggle {
-                cx.update(|cx| {
-                    let visible = launcher.update(cx, |launcher, _| launcher.toggle_visible());
-                    set_launcher_visible(cx, window_handle, &launcher, visible);
-                });
-            }
-
-            cx.background_executor().timer(POLL_INTERVAL).await;
+        while rx.recv().await.is_ok() {
+            cx.update(|cx| {
+                let visible = launcher.update(cx, |launcher, _| launcher.toggle_visible());
+                set_launcher_visible(cx, window_handle, &launcher, visible);
+            });
         }
     })
     .detach();
