@@ -3,6 +3,7 @@
 pub mod app;
 pub mod config;
 pub mod error;
+pub mod index;
 pub mod logging;
 pub mod providers;
 pub mod rules;

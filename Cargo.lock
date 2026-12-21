@@ -1407,11 +1407,13 @@ dependencies = [
 name = "discover"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "criterion",
  "global-hotkey",
  "globset",
  "gpui-kit",
  "ignore",
+ "memchr",
  "proptest",
  "raw-window-handle",
  "thiserror 2.0.21",
