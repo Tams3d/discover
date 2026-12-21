@@ -67,6 +67,18 @@ fn corrupt_file_falls_back_with_a_problem() {
 }
 
 #[test]
+fn out_of_range_values_fall_back_with_a_problem() {
+    let path = temp_path("bounds.json");
+    std::fs::write(&path, r#"{"search": {"max_results": 0}}"#).expect("write config");
+
+    let loaded = load_from(&path);
+    assert!(loaded.problem.is_some());
+    assert_eq!(loaded.config, Config::default());
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn settings_hash_is_stable_and_sensitive() {
     let baseline = Config::default().settings_hash();
     assert_eq!(baseline, Config::default().settings_hash());

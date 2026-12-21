@@ -39,7 +39,48 @@ impl Config {
     pub fn settings_hash(&self) -> u64 {
         crate::rules::rules_hash(&self.index)
     }
+
+    /// Rejects values that would harm the launcher
+    fn validate(&self) -> Result<(), String> {
+        if self.hotkey.show.len() > MAX_HOTKEY_LEN {
+            return Err("hotkey.show is too long".to_owned());
+        }
+        if self.search.debounce_ms > MAX_DEBOUNCE_MS {
+            return Err(format!(
+                "search.debounce_ms must be at most {MAX_DEBOUNCE_MS}"
+            ));
+        }
+        if self.search.max_results == 0 || self.search.max_results > MAX_RESULTS_LIMIT {
+            return Err(format!(
+                "search.max_results must be between 1 and {MAX_RESULTS_LIMIT}"
+            ));
+        }
+        for (name, list) in [
+            ("prune_but_keep_dir_row", &self.index.prune_but_keep_dir_row),
+            ("exclude_names", &self.index.exclude_names),
+            ("exclude_paths", &self.index.exclude_paths),
+            ("exclude_globs", &self.index.exclude_globs),
+        ] {
+            if list.len() > MAX_RULE_ENTRIES {
+                return Err(format!(
+                    "index.{name} has more than {MAX_RULE_ENTRIES} entries"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
+
+/// Largest configuration file that will be parsed
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+/// Longest accepted hotkey description
+const MAX_HOTKEY_LEN: usize = 64;
+/// Longest accepted debounce
+const MAX_DEBOUNCE_MS: u64 = 10_000;
+/// Upper bound for `search.max_results`
+const MAX_RESULTS_LIMIT: usize = 1_000;
+/// Upper bound for each exclusion list
+const MAX_RULE_ENTRIES: usize = 10_000;
 
 /// Global hotkeys
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -118,23 +159,48 @@ pub fn load() -> Loaded {
 
 pub(crate) fn load_from(path: &Path) -> Loaded {
     match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<Config>(&text) {
-            Ok(config) => Loaded {
-                config,
-                problem: None,
-            },
-            Err(err) => {
-                tracing::error!(
-                    %err,
-                    path = %path.display(),
-                    "invalid config; falling back to defaults"
-                );
-                Loaded {
+        Ok(text) => {
+            if text.len() as u64 > MAX_CONFIG_BYTES {
+                tracing::error!(path = %path.display(), "config file is too large");
+                return Loaded {
                     config: Config::default(),
-                    problem: Some(format!("{} is invalid: {err}", path.display())),
+                    problem: Some(format!(
+                        "{} is larger than {MAX_CONFIG_BYTES} bytes",
+                        path.display()
+                    )),
+                };
+            }
+            match serde_json::from_str::<Config>(&text) {
+                Ok(config) => match config.validate() {
+                    Ok(()) => Loaded {
+                        config,
+                        problem: None,
+                    },
+                    Err(problem) => {
+                        tracing::error!(
+                            %problem,
+                            path = %path.display(),
+                            "invalid config; falling back to defaults"
+                        );
+                        Loaded {
+                            config: Config::default(),
+                            problem: Some(format!("{} is invalid: {problem}", path.display())),
+                        }
+                    }
+                },
+                Err(err) => {
+                    tracing::error!(
+                        %err,
+                        path = %path.display(),
+                        "invalid config; falling back to defaults"
+                    );
+                    Loaded {
+                        config: Config::default(),
+                        problem: Some(format!("{} is invalid: {err}", path.display())),
+                    }
                 }
             }
-        },
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let config = Config::default();
             if let Err(err) = save_to(path, &config) {
