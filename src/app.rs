@@ -114,8 +114,14 @@ pub fn run() {
     // The tray speaks its own command type; bridge it into the signal channel
     let (tray_commands, tray_rx) = async_channel::unbounded();
     crate::tray::spawn(tray_commands);
+    let bridge_hotkeys = hotkey_updater.clone();
     std::thread::spawn(move || {
         while let Ok(command) = tray_rx.recv_blocking() {
+            if command == crate::tray::TrayCommand::Resume {
+                // Hotkeys can be lost across sleep, so register again
+                bridge_hotkeys.re_register();
+                continue;
+            }
             let signal = match command {
                 crate::tray::TrayCommand::Show => LauncherSignal::Show,
                 crate::tray::TrayCommand::OpenConfig => LauncherSignal::OpenConfig,
@@ -125,6 +131,7 @@ pub fn run() {
                 crate::tray::TrayCommand::ClearCache => LauncherSignal::ClearCache,
                 crate::tray::TrayCommand::ClearFrecency => LauncherSignal::ClearFrecency,
                 crate::tray::TrayCommand::ClearLogs => LauncherSignal::ClearLogs,
+                crate::tray::TrayCommand::Resume => continue,
                 crate::tray::TrayCommand::Quit => LauncherSignal::Quit,
             };
             if signals.send_blocking(signal).is_err() {
@@ -168,16 +175,31 @@ fn show_message(text: &str) {
 #[cfg(target_os = "windows")]
 const WM_RELOAD_HOTKEY: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 
+/// Work item for the hotkey thread
+enum HotkeyUpdate {
+    Set(HotKey),
+    /// Register the current hotkey again (after sleep/resume)
+    ReRegister,
+}
+
 /// Hands new hotkeys to the message-loop thread
 #[derive(Clone)]
 struct HotkeyUpdater {
     thread_id: Arc<std::sync::OnceLock<u32>>,
-    updates: async_channel::Sender<HotKey>,
+    updates: async_channel::Sender<HotkeyUpdate>,
 }
 
 impl HotkeyUpdater {
     fn send(&self, hotkey: HotKey) {
-        if self.updates.try_send(hotkey).is_err() {
+        self.post(HotkeyUpdate::Set(hotkey));
+    }
+
+    fn re_register(&self) {
+        self.post(HotkeyUpdate::ReRegister);
+    }
+
+    fn post(&self, update: HotkeyUpdate) {
+        if self.updates.try_send(update).is_err() {
             tracing::debug!("hotkey thread is not accepting updates");
             return;
         }
@@ -204,7 +226,7 @@ impl HotkeyUpdater {
 fn spawn_hotkey_listener(
     hotkey: HotKey,
     signals: async_channel::Sender<LauncherSignal>,
-    updates: async_channel::Receiver<HotKey>,
+    updates: async_channel::Receiver<HotkeyUpdate>,
     thread_id: Arc<std::sync::OnceLock<u32>>,
 ) {
     std::thread::spawn(move || {
@@ -257,7 +279,7 @@ fn spawn_hotkey_listener(
 fn run_message_loop(
     manager: GlobalHotKeyManager,
     mut hotkey: HotKey,
-    updates: async_channel::Receiver<HotKey>,
+    updates: async_channel::Receiver<HotkeyUpdate>,
 ) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetMessageW, MSG, TranslateMessage,
@@ -279,19 +301,32 @@ fn run_message_loop(
             break;
         }
         if msg.hwnd.is_null() && msg.message == WM_RELOAD_HOTKEY {
-            while let Ok(next) = updates.try_recv() {
-                if next == hotkey {
-                    continue;
-                }
-                if let Err(err) = manager.unregister(hotkey) {
-                    tracing::warn!(%err, "failed to unregister the old hotkey");
-                }
-                match manager.register(next) {
-                    Ok(()) => hotkey = next,
-                    Err(err) => {
-                        tracing::error!(%err, "failed to register the new hotkey");
+            while let Ok(update) = updates.try_recv() {
+                match update {
+                    HotkeyUpdate::Set(next) => {
+                        if next == hotkey {
+                            continue;
+                        }
+                        if let Err(err) = manager.unregister(hotkey) {
+                            tracing::warn!(%err, "failed to unregister the old hotkey");
+                        }
+                        match manager.register(next) {
+                            Ok(()) => hotkey = next,
+                            Err(err) => {
+                                tracing::error!(%err, "failed to register the new hotkey");
+                                if let Err(err) = manager.register(hotkey) {
+                                    tracing::error!(%err, "failed to restore the old hotkey");
+                                }
+                            }
+                        }
+                    }
+                    HotkeyUpdate::ReRegister => {
+                        // Registration can be lost across sleep/resume
+                        if let Err(err) = manager.unregister(hotkey) {
+                            tracing::warn!(%err, "failed to unregister the hotkey");
+                        }
                         if let Err(err) = manager.register(hotkey) {
-                            tracing::error!(%err, "failed to restore the old hotkey");
+                            tracing::error!(%err, "failed to re-register the hotkey");
                         }
                     }
                 }
@@ -310,7 +345,7 @@ fn run_message_loop(
 fn run_message_loop(
     _manager: GlobalHotKeyManager,
     _hotkey: HotKey,
-    _updates: async_channel::Receiver<HotKey>,
+    _updates: async_channel::Receiver<HotkeyUpdate>,
 ) {
 }
 
@@ -400,7 +435,7 @@ fn spawn_toggle_listener(
                 LauncherSignal::ViewLogs => open_folder(&crate::logging::log_directory()),
                 LauncherSignal::RebuildIndex => {
                     cx.update(|cx| {
-                        launcher.update(cx, |launcher, _| launcher.request_rescan());
+                        launcher.update(cx, |launcher, cx| launcher.request_rescan(cx));
                     });
                 }
                 LauncherSignal::ClearCache => match crate::cache::clear() {

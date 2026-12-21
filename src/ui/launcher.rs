@@ -13,7 +13,7 @@ use crate::index::{self, Index, Snapshot};
 use crate::layout::{RESULT_HEIGHT, ROW_HEIGHT, VISIBLE_RESULTS, WINDOW_WIDTH};
 use crate::providers::apps::AppProvider;
 use crate::providers::frecency::FrecencyStore;
-use crate::providers::{Action, Item, ItemId, Provider, Query};
+use crate::providers::{Action, CancelToken, Item, ItemId, Provider, Query};
 use crate::search;
 use crate::ui::results::render_results;
 
@@ -109,20 +109,7 @@ impl Launcher {
 
         let apps = Arc::new(AppProvider::default());
         let frecency = Arc::new(FrecencyStore::default());
-        cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_spawn(async move { (AppProvider::load(), FrecencyStore::load()) })
-                .await;
-            let Some(this) = this.upgrade() else {
-                return;
-            };
-            this.update(cx, |this, cx| {
-                this.apps = Arc::new(loaded.0);
-                this.frecency = Arc::new(loaded.1);
-                this.schedule_search(cx);
-            });
-        })
-        .detach();
+        Self::reload_sources(cx);
 
         Self {
             input,
@@ -195,9 +182,28 @@ impl Launcher {
         frecency.save();
     }
 
-    /// Asks the indexer to rebuild the index
-    pub(crate) fn request_rescan(&self) {
+    /// Reloads the app list and launch history off the UI thread
+    fn reload_sources(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move { (AppProvider::load(), FrecencyStore::load()) })
+                .await;
+            let Some(this) = this.upgrade() else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.apps = Arc::new(loaded.0);
+                this.frecency = Arc::new(loaded.1);
+                this.schedule_search(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Rebuilds the index and refreshes the app list
+    pub(crate) fn request_rescan(&self, cx: &mut Context<Self>) {
         self.index.request_rescan();
+        Self::reload_sources(cx);
     }
 
     /// Drops the in-memory launch history after the store was deleted
@@ -355,7 +361,44 @@ impl Launcher {
     }
 }
 
-/// Merges app and file hits into one ranked list
+/// File search as a provider over the current snapshot
+struct FileProvider {
+    snapshot: Arc<Snapshot>,
+    limit: usize,
+    generation: Arc<AtomicU64>,
+    expected: u64,
+}
+
+impl Provider for FileProvider {
+    fn id(&self) -> &'static str {
+        "files"
+    }
+
+    fn triggers(&self) -> &'static [&'static str] {
+        &["f", "/"]
+    }
+
+    fn query(&self, q: &Query, _cancel: &CancelToken) -> Vec<Item> {
+        search::search_snapshot(
+            &self.snapshot,
+            &q.text,
+            self.limit,
+            Some((self.generation.as_ref(), self.expected)),
+        )
+        .into_iter()
+        .filter_map(|id| {
+            let row = self.snapshot.row(id)?;
+            let path = self
+                .snapshot
+                .path(id)
+                .unwrap_or_else(|| row.name().to_owned());
+            Some(file_item(&path, row.name(), row.flags().is_directory()))
+        })
+        .collect()
+    }
+}
+
+/// Merges provider hits into one ranked list
 fn compute_results(
     snapshot: Arc<Snapshot>,
     query: String,
@@ -365,26 +408,33 @@ fn compute_results(
     generation: u64,
     limit: usize,
 ) -> Vec<Item> {
-    let parsed = Query::parse(query);
-    let mut items = apps.query(&parsed, &Default::default());
-    for item in &mut items {
-        item.score *= frecency.boost(&item.id.0);
+    let files = FileProvider {
+        snapshot,
+        limit,
+        generation: Arc::clone(&current),
+        expected: generation,
+    };
+    let providers: [&dyn Provider; 2] = [apps.as_ref(), &files];
+    let parsed = Query::parse(query, |token| {
+        providers.iter().any(|provider| {
+            provider
+                .triggers()
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(token))
+        })
+    });
+
+    let cancel = CancelToken::default();
+    let mut items = Vec::new();
+    for provider in providers {
+        if !provider.accepts(&parsed) {
+            continue;
+        }
+        items.extend(provider.query(&parsed, &cancel));
     }
 
-    let file_ids = search::search_snapshot(
-        &snapshot,
-        &parsed.text,
-        limit,
-        Some((current.as_ref(), generation)),
-    );
-    for id in file_ids {
-        let Some(row) = snapshot.row(id) else {
-            continue;
-        };
-        let path = snapshot.path(id).unwrap_or_else(|| row.name().to_owned());
-        let mut item = file_item(&path, row.name(), row.flags().is_directory());
+    for item in &mut items {
         item.score *= frecency.boost(&item.id.0);
-        items.push(item);
     }
 
     items.sort_by(|a, b| b.score.total_cmp(&a.score));

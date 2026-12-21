@@ -12,6 +12,8 @@ pub enum TrayCommand {
     OpenData,
     ViewLogs,
     RebuildIndex,
+    /// The machine resumed from sleep
+    Resume,
     ClearCache,
     ClearFrecency,
     ClearLogs,
@@ -30,9 +32,10 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
         DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
-        MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
-        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+        MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW,
+        PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+        TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
+        WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
     };
 
     use super::TrayCommand;
@@ -251,6 +254,15 @@ mod imp {
                     _ => {}
                 }
                 0
+            }
+            WM_POWERBROADCAST => {
+                // Hotkeys can be lost across sleep; the launcher re-registers
+                if wparam == PBT_APMRESUMEAUTOMATIC as usize
+                    || wparam == PBT_APMRESUMESUSPEND as usize
+                {
+                    forward(TrayCommand::Resume);
+                }
+                1
             }
             WM_DESTROY => {
                 remove_icon(hwnd);
