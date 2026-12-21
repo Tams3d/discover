@@ -570,19 +570,49 @@ fn set_window_visibility(window: &Window, visible: bool) {
     }
 }
 
-/// Places the launcher centred horizontally and 1/3 from the top of the screen
+/// Places the launcher centred horizontally and 1/3 from the top of the
+/// monitor under the cursor, falling back to the primary display
 fn window_bounds(window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
-    cx.primary_display().map_or_else(
-        // Fallback: place window at top-left when display info is unavailable
-        || Bounds::new(point(px(0.), px(0.)), window_size),
-        |display| {
-            let visible = display.visible_bounds();
-            let origin = point(
-                visible.origin.x + (visible.size.width - window_size.width) * 0.5,
-                visible.origin.y + (visible.size.height - window_size.height) / 3.0,
-            );
+    display_under_cursor(cx)
+        .or_else(|| cx.primary_display())
+        .map_or_else(
+            // Fallback: place window at top-left when display info is unavailable
+            || Bounds::new(point(px(0.), px(0.)), window_size),
+            |display| {
+                let visible = display.visible_bounds();
+                let origin = point(
+                    visible.origin.x + (visible.size.width - window_size.width) * 0.5,
+                    visible.origin.y + (visible.size.height - window_size.height) / 3.0,
+                );
 
-            Bounds::new(origin, window_size)
-        },
-    )
+                Bounds::new(origin, window_size)
+            },
+        )
+}
+
+/// Finds the GPUI display whose monitor contains the mouse cursor
+#[cfg(target_os = "windows")]
+fn display_under_cursor(cx: &App) -> Option<std::rc::Rc<dyn gpui_kit::PlatformDisplay>> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut cursor = POINT { x: 0, y: 0 };
+    // SAFETY: cursor is a valid out pointer for the cursor position
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        return None;
+    }
+    // SAFETY: pure lookup of the monitor containing the point
+    let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_null() {
+        return None;
+    }
+    // GPUI identifies displays by their monitor handle
+    let id = gpui_kit::DisplayId::new(monitor as usize as u64);
+    cx.displays().into_iter().find(|display| display.id() == id)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn display_under_cursor(cx: &App) -> Option<std::rc::Rc<dyn gpui_kit::PlatformDisplay>> {
+    cx.primary_display()
 }
