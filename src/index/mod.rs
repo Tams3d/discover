@@ -14,9 +14,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use rayon::prelude::*;
 
+use crate::cache::{self, JournalState};
 use crate::rules::{Rules, RulesConfig};
 
 /// A globally unique row id. Zero means "no parent"
@@ -50,6 +53,11 @@ impl RowIds {
     /// Reserves `count` consecutive row ids and returns the first
     pub fn allocate_many(&self, count: usize) -> RowId {
         self.next.fetch_add(count as u64, Ordering::Relaxed)
+    }
+
+    /// Ensures future ids are greater than any id already in use
+    pub fn ensure_after(&self, id: RowId) {
+        self.next.fetch_max(id.saturating_add(1), Ordering::Relaxed);
     }
 }
 
@@ -87,6 +95,14 @@ impl RowFlags {
     /// Returns true when the row is a directory
     pub fn is_directory(self) -> bool {
         self.0 & Self::DIRECTORY != 0
+    }
+
+    pub(crate) fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn from_bits(bits: u8) -> Self {
+        Self(bits)
     }
 }
 
@@ -155,6 +171,87 @@ impl Segment {
             local,
         }
     }
+
+    pub(crate) fn keys(&self) -> &[RowId] {
+        &self.keys
+    }
+
+    pub(crate) fn parents(&self) -> &[RowId] {
+        &self.parents
+    }
+
+    pub(crate) fn flags(&self) -> &[RowFlags] {
+        &self.flags
+    }
+
+    pub(crate) fn names(&self) -> &[u8] {
+        &self.names
+    }
+
+    pub(crate) fn name_offsets(&self) -> &[u32] {
+        &self.name_offsets
+    }
+
+    /// Rebuilds a segment from cached parts; the lowercase arena is derived
+    pub(crate) fn from_parts(
+        keys: Vec<RowId>,
+        parents: Vec<RowId>,
+        flags: Vec<RowFlags>,
+        names: Vec<u8>,
+        name_offsets: Vec<u32>,
+    ) -> Self {
+        let (names_lower, lower_offsets) = lowercase_arena(&names, &name_offsets);
+        Self {
+            keys,
+            parents,
+            flags,
+            names,
+            name_offsets,
+            names_lower,
+            lower_offsets,
+        }
+    }
+}
+
+/// Builds the lowercase name arena in parallel chunks of rows
+fn lowercase_arena(names: &[u8], name_offsets: &[u32]) -> (Vec<u8>, Vec<u32>) {
+    const CHUNK: usize = 4_096;
+
+    let rows = name_offsets.len().saturating_sub(1);
+    if rows == 0 {
+        return (Vec::new(), vec![0]);
+    }
+    let chunks = (0..rows)
+        .step_by(CHUNK)
+        .map(|start| start..(start + CHUNK).min(rows))
+        .collect::<Vec<_>>();
+    let lowered = chunks
+        .par_iter()
+        .map(|range| {
+            let mut bytes = Vec::new();
+            let mut offsets = Vec::with_capacity(range.len());
+            for row in range.clone() {
+                offsets.push(bytes.len() as u32);
+                let start = name_offsets[row] as usize;
+                let end = name_offsets[row + 1] as usize;
+                // Names are written from `&str`, so the arena is valid UTF-8
+                let name = std::str::from_utf8(&names[start..end]).unwrap_or_default();
+                bytes.extend_from_slice(name.to_lowercase().as_bytes());
+            }
+            (bytes, offsets)
+        })
+        .collect::<Vec<_>>();
+
+    let total = lowered.iter().map(|(bytes, _)| bytes.len()).sum();
+    let mut names_lower = Vec::with_capacity(total);
+    let mut lower_offsets = Vec::with_capacity(rows + 1);
+    for (bytes, offsets) in lowered {
+        let base = names_lower.len() as u32;
+        lower_offsets.extend(offsets.into_iter().map(|offset| offset + base));
+        names_lower.extend_from_slice(&bytes);
+    }
+    lower_offsets.push(names_lower.len() as u32);
+    (names_lower, lower_offsets)
 }
 
 /// A borrowed row
@@ -336,6 +433,14 @@ impl Snapshot {
         &self.segments
     }
 
+    /// Largest row id across every segment
+    pub fn max_key(&self) -> Option<RowId> {
+        self.segments
+            .iter()
+            .filter_map(|segment| segment.last_key())
+            .max()
+    }
+
     /// Iterates every row in the snapshot
     pub fn iter(&self) -> impl Iterator<Item = RowRef<'_>> {
         self.segments
@@ -383,6 +488,12 @@ impl Index {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Replaces the whole snapshot and bumps the generation
+    pub fn replace(&self, snapshot: Snapshot) {
+        self.current.store(Arc::new(snapshot));
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
     /// Publishes a new segment and bumps the generation
     pub fn publish(&self, segment: Segment) {
         if segment.is_empty() {
@@ -411,6 +522,23 @@ fn run_indexer(index: Arc<Index>) {
             Rules::empty()
         }
     };
+    let rules_hash = rules.settings_hash();
+    let journal = match cache::load(rules_hash) {
+        Ok(Some((snapshot, journal))) => {
+            if let Some(max) = snapshot.max_key() {
+                index.ids().ensure_after(max);
+            }
+            index.replace(snapshot);
+            journal
+        }
+        Ok(None) => JournalState::default(),
+        Err(err) => {
+            tracing::warn!(%err, "discarding the index cache");
+            JournalState::default()
+        }
+    };
+    let had_cache = !index.load_full().is_empty();
+
     let prefixes = roots::priority_prefixes();
     let mut scan_roots = roots::discover_roots();
     if scan_roots.is_empty() {
@@ -418,6 +546,14 @@ fn run_indexer(index: Arc<Index>) {
         return;
     }
     scan_roots.sort_by_key(|root| u8::from(!root.priority));
+
+    // With a cache the fresh scan builds aside and swaps in when complete;
+    // without one it streams into the live index so results appear early
+    let target = if had_cache {
+        Arc::new(Index::new())
+    } else {
+        Arc::clone(&index)
+    };
 
     let queue = Arc::new(Mutex::new(VecDeque::from(scan_roots)));
     let worker_count = std::thread::available_parallelism()
@@ -430,10 +566,10 @@ fn run_indexer(index: Arc<Index>) {
             let queue = Arc::clone(&queue);
             let rules = rules.clone();
             let prefixes = prefixes.clone();
-            let index = Arc::clone(&index);
+            let target = Arc::clone(&target);
             std::thread::spawn(move || {
                 while let Some(root) = next_root(&queue) {
-                    scan_root(root, &rules, &prefixes, &index);
+                    scan_root(root, &rules, &prefixes, &target);
                 }
             })
         })
@@ -444,6 +580,40 @@ fn run_indexer(index: Arc<Index>) {
             tracing::error!("an index worker panicked");
         }
     }
+
+    if had_cache {
+        let fresh = Snapshot::clone(&target.load_full());
+        if !fresh.is_empty() {
+            if let Some(max) = fresh.max_key() {
+                index.ids().ensure_after(max);
+            }
+            index.replace(fresh);
+        }
+    }
+
+    if let Err(err) = cache::save(&index.load_full(), rules_hash, journal) {
+        tracing::warn!(%err, "failed to save the index cache");
+    }
+    spawn_cache_writer(Arc::clone(&index), rules_hash, journal);
+}
+
+/// Persists the index every ten minutes when it changed
+fn spawn_cache_writer(index: Arc<Index>, rules_hash: u64, journal: JournalState) {
+    std::thread::spawn(move || {
+        let mut saved = index.generation();
+        loop {
+            std::thread::sleep(Duration::from_secs(600));
+            let generation = index.generation();
+            if generation == saved {
+                continue;
+            }
+            let snapshot = index.load_full();
+            match cache::save(&snapshot, rules_hash, journal) {
+                Ok(()) => saved = generation,
+                Err(err) => tracing::warn!(%err, "failed to save the index cache"),
+            }
+        }
+    });
 }
 
 fn scan_root(root: roots::ScanRoot, rules: &Rules, prefixes: &[String], index: &Arc<Index>) {

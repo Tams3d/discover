@@ -7,6 +7,7 @@ pub mod search;
 pub mod usn;
 
 mod autostart;
+mod cache;
 mod config;
 mod error;
 mod providers;

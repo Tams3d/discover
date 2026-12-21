@@ -8,6 +8,7 @@ repository = "https://github.com/Tams3d/discover"
 
 [dependencies]
 arc-swap = "1"
+crc32fast = "1"
 global-hotkey = "0.11.0"
 globset = "0.4"
 gpui-kit = "1.0.0"
