@@ -11,6 +11,8 @@ struct AppEntry {
     name_lower: String,
     /// Target handed to the shell when launching
     launch: String,
+    /// Lowercase executable the target launches, when known
+    target: Option<String>,
     /// Line shown under the name
     subtitle: String,
 }
@@ -131,6 +133,7 @@ fn scan_apps() -> (Vec<AppEntry>, std::collections::HashSet<String>) {
     #[cfg(windows)]
     let _com = com_guard();
     let mut shortcut_exes = std::collections::HashSet::new();
+    let mut shortcut_names = std::collections::HashSet::new();
     let mut targets = std::collections::HashSet::new();
     let mut apps = Vec::new();
     for root in roots {
@@ -169,37 +172,60 @@ fn scan_apps() -> (Vec<AppEntry>, std::collections::HashSet<String>) {
                 continue;
             };
             let name = stem.to_owned();
-            #[cfg(windows)]
-            {
-                // The executable this entry ends up launching
-                let target = if ext == "lnk" {
-                    shortcut_target(path)
-                } else {
-                    Some(path.to_path_buf())
-                };
-                if let Some(target) = target {
-                    targets.insert(target.to_string_lossy().to_ascii_lowercase());
-                    if let Some(exe) = target.file_name() {
-                        shortcut_exes.insert(exe.to_string_lossy().to_ascii_lowercase());
-                    }
+            let target = app_target(path, &ext);
+            if let Some(target) = &target {
+                targets.insert(target.clone());
+                if let Some(exe) = std::path::Path::new(target).file_name() {
+                    shortcut_exes.insert(exe.to_string_lossy().to_ascii_lowercase());
                 }
             }
+            shortcut_names.insert(name.to_lowercase());
             let path = path.to_string_lossy().into_owned();
             apps.push(AppEntry {
                 name_lower: name.to_lowercase(),
                 name,
                 subtitle: path.clone(),
                 launch: path,
+                target,
             });
         }
     }
 
     #[cfg(windows)]
-    packaged::scan_packaged_apps(&mut apps, &shortcut_exes);
+    packaged::scan_packaged_apps(&mut apps, &shortcut_exes, &shortcut_names);
 
-    apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
+    apps.sort_by(|a, b| {
+        a.name_lower
+            .cmp(&b.name_lower)
+            .then_with(|| a.launch.cmp(&b.launch))
+    });
     apps.dedup_by(|a, b| a.name_lower == b.name_lower && a.launch == b.launch);
+    // The same executable is often listed under several names (user and
+    // machine Start Menu, the Startup folder); keep the first
+    let mut seen_targets = std::collections::HashSet::new();
+    apps.retain(|app| match &app.target {
+        Some(target) => seen_targets.insert(target.clone()),
+        None => true,
+    });
     (apps, targets)
+}
+
+/// Executable an app entry launches, lowercased
+fn app_target(path: &std::path::Path, ext: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let target = if ext == "lnk" {
+            shortcut_target(path)
+        } else {
+            Some(path.to_path_buf())
+        };
+        target.map(|target| target.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, ext);
+        None
+    }
 }
 
 /// Balances COM initialisation for the scanning thread

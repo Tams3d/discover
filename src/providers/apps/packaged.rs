@@ -7,8 +7,9 @@ use super::AppEntry;
 pub(super) fn scan_packaged_apps(
     apps: &mut Vec<AppEntry>,
     shortcut_exes: &std::collections::HashSet<String>,
+    shortcut_names: &std::collections::HashSet<String>,
 ) {
-    if let Err(err) = enumerate_packaged_apps(apps, shortcut_exes) {
+    if let Err(err) = enumerate_packaged_apps(apps, shortcut_exes, shortcut_names) {
         tracing::debug!(%err, "failed to enumerate packaged apps");
     }
 }
@@ -17,6 +18,7 @@ pub(super) fn scan_packaged_apps(
 fn enumerate_packaged_apps(
     apps: &mut Vec<AppEntry>,
     shortcut_exes: &std::collections::HashSet<String>,
+    shortcut_names: &std::collections::HashSet<String>,
 ) -> windows::core::Result<()> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
@@ -92,12 +94,14 @@ fn enumerate_packaged_apps(
         if name_text.is_empty() || aumid_text.is_empty() {
             continue;
         }
-        // Skip apps a Start Menu shortcut already launches: the AUMID embeds
-        // the executable name (for example Microsoft.Office.WINWORD.EXE.15)
+        // Skip apps a Start Menu shortcut already launches, matched either
+        // by the executable embedded in the AUMID (Microsoft.Office.WINWORD.EXE.15)
+        // or by the display name (Figma)
         let aumid_lower = aumid_text.to_ascii_lowercase();
-        if shortcut_exes
-            .iter()
-            .any(|exe| aumid_lower.contains(exe.as_str()))
+        if shortcut_names.contains(&name_text.to_lowercase())
+            || shortcut_exes
+                .iter()
+                .any(|exe| aumid_lower.contains(exe.as_str()))
         {
             continue;
         }
@@ -105,6 +109,7 @@ fn enumerate_packaged_apps(
             name_lower: name_text.to_lowercase(),
             name: name_text,
             launch: format!("shell:AppsFolder\\{aumid_text}"),
+            target: None,
             subtitle: "Windows app".to_owned(),
         });
     }
