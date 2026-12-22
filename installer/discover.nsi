@@ -18,6 +18,10 @@ CRCCheck on
 !ifndef VERSION
   !define VERSION "0.0.0"
 !endif
+; Numeric version for the resource block: pre-release suffixes are not numeric
+!ifndef BASEVERSION
+  !define BASEVERSION "${VERSION}"
+!endif
 
 !define APP_NAME "Discover"
 !define APP_PUBLISHER "TAMILSELVAN (Tams3d)"
@@ -29,7 +33,7 @@ CRCCheck on
 Var RemoveData
 Var RemoveDataCheckbox
 
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${BASEVERSION}.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP_NAME} installer"

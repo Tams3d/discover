@@ -41,7 +41,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "cargo build failed"
 }
 
-& $makensis "/DVERSION=$Version" installer\discover.nsi
+# The resource block needs a purely numeric version
+$BaseVersion = ($Version -split "-")[0]
+& $makensis "/DVERSION=$Version" "/DBASEVERSION=$BaseVersion" installer\discover.nsi
 if ($LASTEXITCODE -ne 0) {
     throw "makensis failed"
 }

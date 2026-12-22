@@ -1,0 +1,167 @@
+name: Release
+
+# Triggers:
+#   - pushing a tag: v0.2.0 (stable), v0.2.0-alpha.1, v0.2.0-beta.2
+#   - manually from the Actions tab (dev build, no release)
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.parse.outputs.version }}
+      full: ${{ steps.parse.outputs.full }}
+      channel: ${{ steps.parse.outputs.channel }}
+      prerelease: ${{ steps.parse.outputs.prerelease }}
+      title: ${{ steps.parse.outputs.title }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse and validate the version
+        id: parse
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            # Only v1.2.3, v1.2.3-alpha.1 and v1.2.3-beta.2 are release tags
+            if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-(alpha|beta)\.([0-9]+))?$ ]]; then
+              echo "::error::'$tag' is not a release tag. Use v1.2.3, v1.2.3-alpha.1 or v1.2.3-beta.2."
+              exit 1
+            fi
+            version="${BASH_REMATCH[1]}"
+            channel="${BASH_REMATCH[3]:-stable}"
+            number="${BASH_REMATCH[4]}"
+            if [[ "$version" != "$cargo_version" ]]; then
+              echo "::error::Tag version $version does not match Cargo.toml ($cargo_version)."
+              exit 1
+            fi
+            if [[ "$channel" == stable ]]; then
+              title="Discover $version"
+            else
+              title="Discover $version - ${channel^} $number"
+            fi
+          else
+            version="$cargo_version"
+            channel="dev"
+            number=""
+            title="Discover $version (dev build)"
+          fi
+
+          # The full version keeps pre-release suffixes apart on disk
+          full="$version"
+          if [[ "$channel" == alpha || "$channel" == beta ]]; then
+            full="$version-$channel.$number"
+          fi
+
+          prerelease=false
+          if [[ "$channel" == alpha || "$channel" == beta ]]; then
+            prerelease=true
+          fi
+
+          {
+            echo "version=$version"
+            echo "full=$full"
+            echo "channel=$channel"
+            echo "prerelease=$prerelease"
+            echo "title=$title"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) { $makensis = "makensis" }
+          & $makensis "/DVERSION=${{ needs.version.outputs.full }}" "/DBASEVERSION=${{ needs.version.outputs.version }}" installer\discover.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $installer = "dist\Discover-${{ needs.version.outputs.full }}-Setup.exe"
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+          Set-Content "dist\SHA256SUMS.txt" "$hash  $(Split-Path $installer -Leaf)" -Encoding ascii
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-windows-x64-${{ needs.version.outputs.full }}
+          path: |
+            dist/Discover-*-Setup.exe
+            dist/SHA256SUMS.txt
+
+  release:
+    needs: [version, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # The notes are the CHANGELOG section for this version; when it is
+      # missing, GitHub generates them from the commits instead
+      - name: Extract the changelog entry
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          full="${{ needs.version.outputs.full }}"
+          base="${{ needs.version.outputs.version }}"
+          touch CHANGELOG.md
+          extract() {
+            awk -v version="$1" '
+              index($0, "## [" version "]") == 1 { inside = 1; next }
+              inside && /^## \[/ { exit }
+              inside { print }
+            ' CHANGELOG.md
+          }
+          # Prefer a channel-specific entry, fall back to the base version
+          extract "$full" > notes.md
+          if [[ ! -s notes.md && "$full" != "$base" ]]; then
+            extract "$base" > notes.md
+          fi
+          if [[ -s notes.md ]]; then
+            echo "path=notes.md" >> "$GITHUB_OUTPUT"
+          else
+            echo "No CHANGELOG entry for $full; falling back to generated notes."
+          fi
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ needs.version.outputs.title }}
+          body_path: ${{ steps.notes.outputs.path }}
+          files: dist/*
+          prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+          generate_release_notes: ${{ steps.notes.outputs.path == '' }}
