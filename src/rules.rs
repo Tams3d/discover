@@ -4,10 +4,11 @@
 //! directories are pruned but keep their own row, so searching for
 //! `node_modules` still finds the folder
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
 /// Attributes of an entry that influence exclusion
@@ -217,7 +218,17 @@ impl Default for RulesConfig {
 const CONDITIONAL_NAMES: &[&str] = &["target", "build", "dist", "out", "bin", "obj", "vendor"];
 
 /// Bump when the matching logic changes in a way the rules hash must notice
-const RULES_VERSION: u8 = 1;
+const RULES_VERSION: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ProjectMarkers {
+    cargo: bool,
+    package: bool,
+    composer: bool,
+    go: bool,
+    cmake: bool,
+    csproj: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct Rules {
@@ -226,13 +237,15 @@ pub struct Rules {
     exclude_names: HashSet<String>,
     exclude_paths: Vec<String>,
     exclude_globs: GlobSet,
+    /// Sibling manifest probes cached per parent directory for one scan
+    markers: Arc<Mutex<HashMap<PathBuf, ProjectMarkers>>>,
 }
 
 impl Rules {
     pub fn new(config: RulesConfig) -> Result<Self, globset::Error> {
         let mut globs = GlobSetBuilder::new();
         for pattern in &config.exclude_globs {
-            globs.add(Glob::new(pattern)?);
+            globs.add(GlobBuilder::new(pattern).case_insensitive(true).build()?);
         }
         Ok(Self {
             prune_names: lowercase_set(&config.prune_but_keep_dir_row),
@@ -244,6 +257,7 @@ impl Rules {
                 .filter(|path| !path.is_empty())
                 .collect(),
             exclude_globs: globs.build()?,
+            markers: Arc::new(Mutex::new(HashMap::new())),
             config,
         })
     }
@@ -263,6 +277,7 @@ impl Rules {
             exclude_names: HashSet::new(),
             exclude_paths: Vec::new(),
             exclude_globs: GlobSet::empty(),
+            markers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -282,6 +297,9 @@ impl Rules {
         attributes: Attributes,
         priority: bool,
     ) -> Decision {
+        if priority {
+            return Decision::Keep;
+        }
         let lower = lower_name(name);
 
         if is_dir && self.config.skip_hidden_dirs && (attributes.hidden || lower.starts_with('.')) {
@@ -290,38 +308,36 @@ impl Rules {
         if is_dir && self.config.skip_system_attr && attributes.system {
             return Decision::Drop;
         }
-        if priority {
-            return Decision::Keep;
-        }
 
         // The entry itself is a heavy directory: keep the row, skip the contents
         if is_dir && self.prune_names.contains(lower.as_ref()) {
             return Decision::Prune;
         }
 
-        // Anything below a pruned or excluded directory goes away
-        if self.has_excluded_ancestor(path) {
-            return Decision::Drop;
-        }
-
         if self.exclude_names.contains(lower.as_ref()) {
             return Decision::Drop;
         }
 
-        if is_dir && is_conditional_project_dir(lower.as_ref(), path) {
+        if is_dir && self.is_conditional_project_dir(lower.as_ref(), path) {
             return Decision::Prune;
         }
 
-        for prefix in &self.exclude_paths {
-            if path_eq(path, prefix) {
-                return if is_dir {
-                    Decision::Prune
-                } else {
-                    Decision::Drop
-                };
-            }
-            if path_starts_with(path, prefix) {
-                return Decision::Drop;
+        if !self.exclude_paths.is_empty() {
+            let lower_path = normalize_path(path);
+            for prefix in &self.exclude_paths {
+                if lower_path == *prefix {
+                    return if is_dir {
+                        Decision::Prune
+                    } else {
+                        Decision::Drop
+                    };
+                }
+                if lower_path
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('\\'))
+                {
+                    return Decision::Drop;
+                }
             }
         }
 
@@ -332,23 +348,31 @@ impl Rules {
         Decision::Keep
     }
 
-    fn has_excluded_ancestor(&self, path: &str) -> bool {
-        let mut parts = path.split('\\').peekable();
-        while let Some(part) = parts.next() {
-            if parts.peek().is_none() {
-                break;
-            }
-            if part.is_empty() {
-                continue;
-            }
-            let lower = lower_name(part);
-            if self.prune_names.contains(lower.as_ref())
-                || self.exclude_names.contains(lower.as_ref())
-            {
-                return true;
-            }
+    fn is_conditional_project_dir(&self, name: &str, path: &str) -> bool {
+        if !CONDITIONAL_NAMES.contains(&name) {
+            return false;
         }
-        false
+        // The project file is a sibling of the directory, not inside it
+        let Some(parent) = Path::new(path).parent() else {
+            return false;
+        };
+        let markers = self.project_markers(parent);
+        match name {
+            "target" => markers.cargo,
+            "vendor" => markers.composer || markers.go,
+            "bin" | "obj" => markers.csproj || markers.package,
+            _ => markers.package || markers.cmake || markers.csproj,
+        }
+    }
+
+    fn project_markers(&self, parent: &Path) -> ProjectMarkers {
+        let mut cache = crate::index::lock(&self.markers);
+        if let Some(&markers) = cache.get(parent) {
+            return markers;
+        }
+        let markers = probe_project_markers(parent);
+        cache.insert(parent.to_path_buf(), markers);
+        markers
     }
 }
 
@@ -384,10 +408,14 @@ fn lowercase_set(values: &[String]) -> HashSet<String> {
 }
 
 fn lower_name(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    if name.is_ascii() {
+        if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        }
     } else {
-        std::borrow::Cow::Borrowed(name)
+        std::borrow::Cow::Owned(name.to_lowercase())
     }
 }
 
@@ -397,46 +425,33 @@ fn normalize_path(path: &str) -> String {
         .to_lowercase()
 }
 
-fn path_eq(path: &str, prefix: &str) -> bool {
-    path.len() == prefix.len() && path.as_bytes().eq_ignore_ascii_case(prefix.as_bytes())
-}
-
-fn path_starts_with(path: &str, prefix: &str) -> bool {
-    path.len() > prefix.len()
-        && path.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-        && path.as_bytes().get(prefix.len()) == Some(&b'\\')
-}
-
-fn is_conditional_project_dir(name: &str, path: &str) -> bool {
-    if !CONDITIONAL_NAMES.contains(&name) {
-        return false;
-    }
-    // The project file is a sibling of the directory, not inside it
-    let Some(parent) = Path::new(path).parent() else {
-        return false;
-    };
-    match name {
-        "target" => parent.join("Cargo.toml").exists(),
-        "vendor" => parent.join("composer.json").exists() || parent.join("go.mod").exists(),
-        "bin" | "obj" => has_csproj(parent) || parent.join("package.json").exists(),
-        _ => {
-            parent.join("package.json").exists()
-                || parent.join("CMakeLists.txt").exists()
-                || has_csproj(parent)
-        }
-    }
-}
-
-fn has_csproj(dir: &Path) -> bool {
+fn probe_project_markers(dir: &Path) -> ProjectMarkers {
+    let mut markers = ProjectMarkers::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
+        return markers;
     };
-    entries.flatten().any(|entry| {
-        entry
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.eq_ignore_ascii_case("Cargo.toml") {
+            markers.cargo = true;
+        } else if name.eq_ignore_ascii_case("package.json") {
+            markers.package = true;
+        } else if name.eq_ignore_ascii_case("composer.json") {
+            markers.composer = true;
+        } else if name.eq_ignore_ascii_case("go.mod") {
+            markers.go = true;
+        } else if name.eq_ignore_ascii_case("CMakeLists.txt") {
+            markers.cmake = true;
+        } else if entry
             .path()
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("csproj"))
-    })
+        {
+            markers.csproj = true;
+        }
+    }
+    markers
 }
 
 fn fnv1a(bytes: &[u8], mut hash: u64) -> u64 {

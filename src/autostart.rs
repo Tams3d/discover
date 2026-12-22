@@ -23,6 +23,8 @@ pub fn ensure_enabled() {
 
 #[cfg(target_os = "windows")]
 fn register() -> Result<(), AppError> {
+    use std::os::windows::ffi::OsStrExt;
+
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
@@ -30,10 +32,17 @@ fn register() -> Result<(), AppError> {
     };
 
     let exe = std::env::current_exe()?;
-    let command = format!("\"{}\"", exe.display());
-    let command: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
-    let subkey: Vec<u16> = RUN_KEY.encode_utf16().chain(Some(0)).collect();
-    let value_name: Vec<u16> = VALUE_NAME.encode_utf16().chain(Some(0)).collect();
+    // Keep the launched path as native UTF-16 instead of a lossy display string
+    let mut command = vec![u16::from(b'"')];
+    command.extend(exe.as_os_str().encode_wide());
+    command.extend([u16::from(b'"'), 0]);
+    let command_bytes = command
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .and_then(|bytes| u32::try_from(bytes).ok())
+        .ok_or_else(|| AppError::Registry("startup command is too long".to_owned()))?;
+    let subkey = crate::win::wide(RUN_KEY);
+    let value_name = crate::win::wide(VALUE_NAME);
 
     let mut key: HKEY = std::ptr::null_mut();
     // SAFETY: subkey is a NUL-terminated UTF-16 string; key is a valid out
@@ -64,7 +73,7 @@ fn register() -> Result<(), AppError> {
             0,
             REG_SZ,
             command.as_ptr() as *const u8,
-            (command.len() * std::mem::size_of::<u16>()) as u32,
+            command_bytes,
         )
     };
     // SAFETY: key is owned by this function and closed exactly once

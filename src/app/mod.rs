@@ -90,12 +90,24 @@ pub fn run() {
                 return;
             }
             let hotkey_changed = previous.hotkey != loaded.config.hotkey;
-            watched.store(Arc::new(loaded.config));
-            if hotkey_changed {
-                match watched.load().hotkey.show.parse::<HotKey>() {
-                    Ok(hotkey) => watcher_hotkeys.send(hotkey),
-                    Err(err) => tracing::error!(%err, "invalid hotkey in the reloaded config"),
+            let parsed_hotkey = if hotkey_changed {
+                match loaded.config.hotkey.show.parse::<HotKey>() {
+                    Ok(hotkey) => Some(hotkey),
+                    Err(err) => {
+                        tracing::error!(
+                            %err,
+                            hotkey = %loaded.config.hotkey.show,
+                            "invalid hotkey in the reloaded config; ignoring the reload"
+                        );
+                        return;
+                    }
                 }
+            } else {
+                None
+            };
+            watched.store(Arc::new(loaded.config));
+            if let Some(hotkey) = parsed_hotkey {
+                watcher_hotkeys.send(hotkey);
             }
             if watcher_signals
                 .try_send(LauncherSignal::ConfigChanged)
@@ -201,11 +213,13 @@ fn open_launcher_window(
                 round_window_corners(window);
             }
 
-            let preference = config.load().ui.theme;
-            crate::theme::apply(window, cx, preference);
+            crate::theme::apply(window, cx, config.load().ui.theme);
+            // Read the preference when the appearance changes, so a reloaded
+            // config is honoured instead of the startup value
+            let theme_config = std::sync::Arc::clone(&config);
             window
                 .observe_window_appearance(move |window, cx| {
-                    crate::theme::apply(window, cx, preference);
+                    crate::theme::apply(window, cx, theme_config.load().ui.theme);
                 })
                 .detach();
 
@@ -256,7 +270,7 @@ fn spawn_toggle_listener(
                     });
                 }
                 LauncherSignal::OpenConfig => match crate::config::config_path() {
-                    Some(path) => crate::ui::launcher::open_path(&path.to_string_lossy()),
+                    Some(path) => crate::ui::launcher::open_path(path.as_os_str()),
                     None => tracing::error!("no configuration path available"),
                 },
                 LauncherSignal::OpenData => crate::ui::launcher::open_folder(&data_directory()),
@@ -306,9 +320,17 @@ fn clear_old_logs() {
             return;
         }
     };
+    // Only rotated daily logs are candidates; panic.log and unrelated files
+    // in the directory are left alone
     let mut files = entries
         .flatten()
         .filter(|entry| entry.path().is_file())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(crate::identity::LOG_PREFIX)
+        })
         .collect::<Vec<_>>();
     // The newest file is the one currently held open
     files.sort_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok());

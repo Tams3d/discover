@@ -21,6 +21,8 @@ fn heavy_directory_is_pruned_but_keeps_its_row() {
         ),
         Decision::Prune
     );
+    // Subtree pruning is enforced by the walker and the tree builder, so the
+    // decision for a child path does not repeat the ancestor scan
     assert_eq!(
         rules.decide(
             r"C:\work\node_modules\pkg\index.js",
@@ -29,7 +31,7 @@ fn heavy_directory_is_pruned_but_keeps_its_row() {
             plain(),
             false
         ),
-        Decision::Drop
+        Decision::Keep
     );
 }
 
@@ -114,19 +116,53 @@ fn project_directories_are_conditional_on_a_sibling_manifest() {
     let path = dir.join("target");
     let path = path.to_string_lossy();
 
-    let rules = rules();
-    assert_eq!(
-        rules.decide(&path, "target", true, plain(), false),
-        Decision::Keep
-    );
+    {
+        let rules = rules();
+        assert_eq!(
+            rules.decide(&path, "target", true, plain(), false),
+            Decision::Keep
+        );
+    }
 
     std::fs::write(dir.join("Cargo.toml"), "").expect("write manifest");
+    // A rescan builds fresh rules, so the cached sibling probe is refreshed
+    let rules = rules();
     assert_eq!(
         rules.decide(&path, "target", true, plain(), false),
         Decision::Prune
     );
 
     std::fs::remove_dir_all(&dir).expect("remove temp dir");
+}
+
+#[test]
+fn non_ascii_names_and_rules_fold_the_same_way() {
+    let mut config = RulesConfig::default();
+    config.exclude_names.push("ÄPFEL".to_owned());
+    let rules = Rules::new(config).expect("rules build");
+    assert_eq!(
+        rules.decide(r"C:\work\äpfel", "äpfel", true, plain(), false),
+        Decision::Drop
+    );
+}
+
+#[test]
+fn hidden_priority_directories_are_kept() {
+    let rules = rules();
+    let hidden = Attributes {
+        hidden: true,
+        system: true,
+    };
+    assert_eq!(
+        rules.decide(
+            r"C:\Users\me\Documents\.hidden",
+            ".hidden",
+            true,
+            hidden,
+            true
+        ),
+        Decision::Keep
+    );
 }
 
 #[test]

@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 mod packaged;
 
@@ -16,10 +17,12 @@ const START_MENU: &str = "Microsoft\\Windows\\Start Menu\\Programs";
 struct AppEntry {
     name: String,
     name_lower: String,
-    /// Target handed to the shell when launching
-    launch: String,
-    /// Lowercase executable the target launches, when known
-    target: Option<String>,
+    /// Target handed to the shell when launching, kept as a native string
+    launch: OsString,
+    /// True when the launch target is a shell namespace path
+    shell: bool,
+    /// Native executable the target launches, when known
+    target: Option<PathBuf>,
     /// Line shown under the name
     subtitle: String,
 }
@@ -44,16 +47,20 @@ impl AppProvider {
 }
 
 fn item(app: &AppEntry, score: f32) -> Item {
+    let launch_text = app.launch.to_string_lossy();
     // Packaged apps have no file to reveal, only a shell target
     let mut actions = vec![
         Action::Open(app.launch.clone()),
-        Action::CopyText(app.launch.clone()),
+        Action::CopyText(launch_text.clone().into_owned()),
     ];
-    if !app.launch.starts_with(SHELL_PREFIX) {
-        actions.insert(1, Action::RevealInFolder(PathBuf::from(&app.launch)));
+    if !app.shell {
+        actions.insert(
+            1,
+            Action::RevealInFolder(PathBuf::from(app.launch.as_os_str())),
+        );
     }
     Item {
-        id: ItemId(format!("app:{}", app.launch)),
+        id: ItemId(format!("app:{launch_text}")),
         title: app.name.clone(),
         subtitle: Some(app.subtitle.clone()),
         score,
@@ -63,10 +70,6 @@ fn item(app: &AppEntry, score: f32) -> Item {
 }
 
 impl Provider for AppProvider {
-    fn id(&self) -> &'static str {
-        "apps"
-    }
-
     fn query(&self, q: &Query, cancel: &CancelToken) -> Vec<Item> {
         if q.is_empty() {
             return Vec::new();
@@ -181,20 +184,22 @@ fn scan_apps() -> (Vec<AppEntry>, std::collections::HashSet<String>) {
             let name = stem.to_owned();
             let target = app_target(path, &ext);
             if let Some(target) = &target {
-                targets.insert(target.clone());
-                if let Some(exe) = std::path::Path::new(target).file_name() {
+                targets.insert(target.to_string_lossy().to_ascii_lowercase());
+                if let Some(exe) = target.file_name() {
                     shortcut_exes.insert(exe.to_string_lossy().to_ascii_lowercase());
                 }
             }
             shortcut_names.insert(name.to_lowercase());
-            let path = path.to_string_lossy().into_owned();
+            let display_path = path.to_string_lossy().into_owned();
             // The shortcut itself is also a file hit; the app entry represents it
-            targets.insert(path.to_ascii_lowercase());
+            targets.insert(display_path.to_ascii_lowercase());
             apps.push(AppEntry {
                 name_lower: name.to_lowercase(),
                 name,
-                subtitle: path.clone(),
-                launch: path,
+                subtitle: display_path.clone(),
+                // Launch uses the native path, not the lossy display string
+                launch: path.as_os_str().to_os_string(),
+                shell: false,
                 target,
             });
         }
@@ -207,11 +212,7 @@ fn scan_apps() -> (Vec<AppEntry>, std::collections::HashSet<String>) {
     apps.sort_by(|a, b| {
         a.name_lower
             .cmp(&b.name_lower)
-            .then_with(|| {
-                b.launch
-                    .starts_with("shell:")
-                    .cmp(&a.launch.starts_with("shell:"))
-            })
+            .then_with(|| a.shell.cmp(&b.shell))
             .then_with(|| a.launch.cmp(&b.launch))
     });
     apps.dedup_by(|a, b| a.name_lower == b.name_lower);
@@ -219,22 +220,21 @@ fn scan_apps() -> (Vec<AppEntry>, std::collections::HashSet<String>) {
     // machine Start Menu, the Startup folder); keep the first
     let mut seen_targets = std::collections::HashSet::new();
     apps.retain(|app| match &app.target {
-        Some(target) => seen_targets.insert(target.clone()),
+        Some(target) => seen_targets.insert(target.to_string_lossy().to_ascii_lowercase()),
         None => true,
     });
     (apps, targets)
 }
 
-/// Executable an app entry launches, lowercased
-fn app_target(path: &std::path::Path, ext: &str) -> Option<String> {
+/// Executable an app entry launches, kept as a native path
+fn app_target(path: &Path, ext: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let target = if ext == "lnk" {
+        if ext == "lnk" {
             shortcut_target(path)
         } else {
             Some(path.to_path_buf())
-        };
-        target.map(|target| target.to_string_lossy().to_ascii_lowercase())
+        }
     }
     #[cfg(not(windows))]
     {
@@ -277,9 +277,7 @@ fn com_guard() -> Option<ComGuard> {
 
 /// Resolves the executable a shortcut points at
 #[cfg(windows)]
-fn shortcut_target(path: &std::path::Path) -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStrExt;
-
+fn shortcut_target(path: &Path) -> Option<PathBuf> {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
     };
@@ -291,22 +289,30 @@ fn shortcut_target(path: &std::path::Path) -> Option<PathBuf> {
     let link: IShellLinkW =
         unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
     let file: IPersistFile = link.cast().ok()?;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let wide = crate::win::wide_os(path.as_os_str());
     // SAFETY: wide is a NUL-terminated UTF-16 path that outlives the call
     unsafe { file.Load(PCWSTR(wide.as_ptr()), STGM_READ) }.ok()?;
 
-    let mut buffer = [0u16; 260];
-    // SAFETY: buffer is a valid writable UTF-16 buffer of the given length and
-    // the find-data pointer is optional
-    unsafe { link.GetPath(&mut buffer, std::ptr::null_mut(), 0) }.ok()?;
-    let end = buffer
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(buffer.len());
-    if end == 0 {
-        return None;
+    // `GetPath` has no size query: grow until the result is NUL-terminated
+    // within the buffer instead of silently truncating a long target
+    let mut size = 260usize;
+    loop {
+        let mut buffer = vec![0u16; size];
+        // SAFETY: buffer is a valid writable UTF-16 buffer of the given
+        // length and the find-data pointer is optional
+        unsafe { link.GetPath(&mut buffer, std::ptr::null_mut(), 0) }.ok()?;
+        let Some(end) = buffer.iter().position(|&unit| unit == 0) else {
+            if size >= 32_768 {
+                return None;
+            }
+            size = (size * 4).min(32_768);
+            continue;
+        };
+        if end == 0 {
+            return None;
+        }
+        return Some(PathBuf::from(crate::win::from_wide_os(&buffer[..end])));
     }
-    Some(PathBuf::from(String::from_utf16_lossy(&buffer[..end])))
 }
 
 #[cfg(test)]

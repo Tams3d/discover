@@ -5,8 +5,9 @@ Discover is a fast rust based application launcher made with GPUI
 ## Privacy
 
 Discover runs entirely on your machine. It has no network features and sends
-no telemetry. Everything it stores (index cache, launch history, logs) stays
-under `%LOCALAPPDATA%\discover`.
+no telemetry. The index cache, launch history and logs stay under
+`%LOCALAPPDATA%\discover`; the configuration file lives under
+`%APPDATA%\discover`.
 
 ## Shortcuts
 
@@ -35,7 +36,7 @@ under `%LOCALAPPDATA%\discover`.
 
 ## Developer Notes:
 
-- The runtime is event driven: hotkey presses and index updates arrive on channels, search runs as a background task with a debounce, and there are no polling timers
+- The UI runtime is event driven: hotkey presses and index updates arrive on channels and search runs as a background task with a debounce; background index maintenance uses slow safety-net timers (USN journal checks, periodic rescans and cache saves)
 - If `GlobalHotKeyManager` fails to register, the error is written to the log
 - We completely customize the appearance of the window
 - The launcher is shown with `Ctrl + Space` - this hotkey may be used elsewhere (like vscode suggestions), and the window stays visible unless the same keys are pressed again
@@ -50,6 +51,7 @@ under `%LOCALAPPDATA%\discover`.
 - Five results are visible at a time; a longer list scrolls and the selection stays in view
 - Packaged (Store/UWP) apps are launched by AUMID, and a packaged app is skipped when a Start Menu shortcut already represents it (same name or same executable)
 - USN records are parsed by a pure parser (`usn.rs`) covered by fixtures and property tests
+- Dependency advisories are not checked by the normal build; run `cargo audit` or `cargo deny check advisories` before a release
 - scans in parallel with about 2 to 8 workers for multiple drives
 - Network drives are skipped by default - only local fixed, removable and RAM disks are indexed
 - dynamic window sizing for the search bar and file lists

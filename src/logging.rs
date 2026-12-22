@@ -10,6 +10,10 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 
 /// Daily log files kept on disk
 const MAX_LOG_FILES: usize = 7;
+/// Upper bound for the synchronous panic log
+const MAX_PANIC_LOG_BYTES: usize = 1024 * 1024;
+/// Upper bound for one panic entry before the log is truncated
+const MAX_PANIC_ENTRY_BYTES: usize = 256 * 1024;
 
 /// Keeps the non-blocking log writer alive for the lifetime of the process
 pub struct LogGuard {
@@ -77,15 +81,33 @@ fn install_panic_hook() {
 
         // The async writer can lose its buffer when the process aborts, so
         // keep a synchronous text copy of the panic and its backtrace
-        let path = log_directory().join(crate::identity::PANIC_LOG);
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
+        let directory = log_directory();
+        let _ = std::fs::create_dir_all(&directory);
+        let path = directory.join(crate::identity::PANIC_LOG);
+        let mut entry = format!("{info}\n{backtrace}\n");
+        if entry.len() > MAX_PANIC_ENTRY_BYTES {
+            let mut end = MAX_PANIC_ENTRY_BYTES;
+            while !entry.is_char_boundary(end) {
+                end -= 1;
+            }
+            entry.truncate(end);
+            entry.push_str("\n[truncated]\n");
+        }
+        let existing = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+        let truncate = existing.saturating_add(entry.len() as u64) > MAX_PANIC_LOG_BYTES as u64;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true);
+        if truncate {
+            options.write(true).truncate(true);
+        } else {
+            options.append(true);
+        }
+        match options.open(&path) {
             Ok(mut file) => {
                 use std::io::Write;
-                if let Err(err) = writeln!(file, "{info}\n{backtrace}") {
+                // Writing through `write_all` works for both append and
+                // truncating modes, unlike a second line terminator
+                if let Err(err) = file.write_all(entry.as_bytes()) {
                     eprintln!(
                         "{}: cannot write {}: {err}",
                         crate::identity::APP_SLUG,

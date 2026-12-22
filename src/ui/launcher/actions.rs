@@ -23,8 +23,8 @@ fn dispatch_action(action: &Action, cx: &mut App) {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn open_path(path: &str) {
-    let path = path.to_owned();
+pub(crate) fn open_path(path: &std::ffi::OsStr) {
+    let path = path.to_os_string();
     // ShellExecuteW may pump the shell's message loop. Doing that inside a GPUI
     // event handler re-enters the app while it is borrowed, which aborts the
     // process. Hand the call to a worker thread instead
@@ -32,8 +32,9 @@ pub(crate) fn open_path(path: &str) {
 }
 
 #[cfg(target_os = "windows")]
-fn shell_open(path: &str) {
-    use std::os::windows::ffi::OsStrExt;
+fn shell_open(path: &std::ffi::OsStr) {
+    use std::path::Path;
+
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
     };
@@ -46,14 +47,8 @@ fn shell_open(path: &str) {
         tracing::warn!(hr, "failed to initialize COM before opening a path");
     }
 
-    let op: Vec<u16> = std::ffi::OsStr::new("open")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let path_w: Vec<u16> = std::ffi::OsStr::new(path)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let op = crate::win::wide("open");
+    let path_w = crate::win::wide_os(path);
     // SAFETY: all strings are NUL-terminated UTF-16 buffers that outlive the call
     let code = unsafe {
         ShellExecuteW(
@@ -78,18 +73,25 @@ fn shell_open(path: &str) {
 
     // Explorer resolves shortcuts natively; the direct shell call can be
     // denied for them (observed for Start Menu .lnk files)
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".lnk") || lower.ends_with(".url") {
+    let shortcut = Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("lnk") || extension.eq_ignore_ascii_case("url")
+        });
+    if shortcut {
         match std::process::Command::new(explorer_path())
             .arg(path)
             .spawn()
         {
             Ok(_) => return,
-            Err(err) => tracing::error!(%err, path, "Explorer fallback failed"),
+            Err(err) => {
+                tracing::error!(%err, path = %Path::new(path).display(), "Explorer fallback failed")
+            }
         }
     }
     let err = AppError::Shell(code as i32);
-    tracing::error!(%err, path, "failed to open path");
+    tracing::error!(%err, path = %Path::new(path).display(), "failed to open path");
 }
 
 /// Opens a folder in the file manager
@@ -104,20 +106,40 @@ pub(crate) fn open_folder(directory: &std::path::Path) {
     }
 }
 
-/// Absolute Explorer path, never resolved through PATH
+/// Absolute Explorer path from the Windows directory, never resolved through
+/// PATH or an environment variable
 #[cfg(target_os = "windows")]
 fn explorer_path() -> std::path::PathBuf {
-    std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-        .join("explorer.exe")
+    use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+
+    let fallback = || std::path::PathBuf::from(r"C:\Windows");
+    let mut size = 260usize;
+    let windows = loop {
+        let mut buffer = vec![0u16; size];
+        // SAFETY: buffer is writable for `size` UTF-16 units
+        let len = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), size as u32) };
+        if len == 0 {
+            break fallback();
+        }
+        let len = len as usize;
+        if len < size {
+            break std::path::PathBuf::from(crate::win::from_wide_os(&buffer));
+        }
+        if len >= 32_768 {
+            break fallback();
+        }
+        size = len + 1;
+    };
+    windows.join("explorer.exe")
 }
 
 #[cfg(target_os = "windows")]
 pub(super) fn reveal_in_folder(path: &std::path::Path) {
     use std::os::windows::process::CommandExt;
 
-    let arg = format!("/select,\"{}\"", path.display());
+    let mut arg = std::ffi::OsString::from("/select,\"");
+    arg.push(path.as_os_str());
+    arg.push("\"");
     if let Err(err) = std::process::Command::new(explorer_path())
         .raw_arg(arg)
         .spawn()
@@ -127,7 +149,7 @@ pub(super) fn reveal_in_folder(path: &std::path::Path) {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn open_path(_path: &str) {}
+pub(crate) fn open_path(_path: &std::ffi::OsStr) {}
 
 #[cfg(not(target_os = "windows"))]
 fn reveal_in_folder(_path: &std::path::Path) {}

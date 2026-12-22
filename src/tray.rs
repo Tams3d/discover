@@ -31,8 +31,8 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
-        MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW,
+        DispatchMessageW, GetCursorPos, GetMessageW, HMENU, IDI_APPLICATION, LoadIconW,
+        MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW,
         PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
         TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
         WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
@@ -146,6 +146,9 @@ mod imp {
                 DispatchMessageW(&msg);
             }
         }
+        // WM_DESTROY may never arrive if GetMessageW fails; make sure the
+        // icon does not linger as a ghost in the notification area
+        remove_icon(hwnd);
     }
 
     fn add_icon(hwnd: HWND) {
@@ -180,6 +183,20 @@ mod imp {
         }
     }
 
+    struct MenuGuard(HMENU);
+
+    impl Drop for MenuGuard {
+        fn drop(&mut self) {
+            if self.0.is_null() {
+                return;
+            }
+            // SAFETY: the guard owns the non-null menu and destroys it exactly once
+            unsafe {
+                DestroyMenu(self.0);
+            }
+        }
+    }
+
     fn forward(command: TrayCommand) {
         let Some(commands) = COMMANDS.get() else {
             return;
@@ -191,8 +208,8 @@ mod imp {
 
     fn show_menu(hwnd: HWND) {
         // SAFETY: creates an empty popup menu owned by this thread
-        let menu = unsafe { CreatePopupMenu() };
-        if menu.is_null() {
+        let menu = MenuGuard(unsafe { CreatePopupMenu() });
+        if menu.0.is_null() {
             tracing::error!("failed to create the tray menu");
             return;
         }
@@ -201,16 +218,25 @@ mod imp {
             // Separator before the last item (Quit)
             if position + 1 == items.len() {
                 // SAFETY: menu is valid; a separator needs no text
-                unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) };
+                if unsafe { AppendMenuW(menu.0, MF_SEPARATOR, 0, std::ptr::null()) } == 0 {
+                    tracing::error!("failed to add the tray menu separator");
+                    return;
+                }
             }
             let label = wide(label);
+            let id = u32::try_from(position + 1).expect("menu id fits in u32");
             // SAFETY: menu is valid and label is NUL-terminated UTF-16
-            unsafe { AppendMenuW(menu, MF_STRING, position + 1, label.as_ptr()) };
+            if unsafe { AppendMenuW(menu.0, MF_STRING, id as usize, label.as_ptr()) } == 0 {
+                tracing::error!("failed to add a tray menu entry");
+                return;
+            }
         }
 
         let mut point = POINT { x: 0, y: 0 };
         // SAFETY: point is a valid out pointer for the cursor position
-        unsafe { GetCursorPos(&mut point) };
+        if unsafe { GetCursorPos(&mut point) } == 0 {
+            return;
+        }
 
         // SAFETY: menu is valid, hwnd is our tray window, and TPM_RETURNCMD
         // makes the call return the picked id instead of posting WM_COMMAND
@@ -218,7 +244,7 @@ mod imp {
             // The menu only dismisses itself when the owner is foreground
             SetForegroundWindow(hwnd);
             let picked = TrackPopupMenu(
-                menu,
+                menu.0,
                 TPM_RETURNCMD | TPM_NONOTIFY,
                 point.x,
                 point.y,
@@ -227,14 +253,18 @@ mod imp {
                 std::ptr::null(),
             );
             PostMessageW(hwnd, WM_NULL, 0, 0);
-            DestroyMenu(menu);
             picked
         };
+        drop(menu);
 
-        if picked == 0 {
+        // A failed or cancelled popup returns zero or a negative value
+        let Some(index) = usize::try_from(picked)
+            .ok()
+            .and_then(|picked| picked.checked_sub(1))
+        else {
             return;
-        }
-        if let Some((_, command)) = items.get(picked as usize - 1) {
+        };
+        if let Some((_, command)) = items.get(index) {
             forward(*command);
         }
     }

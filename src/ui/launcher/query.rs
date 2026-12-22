@@ -19,10 +19,6 @@ struct FileProvider {
 }
 
 impl Provider for FileProvider {
-    fn id(&self) -> &'static str {
-        "files"
-    }
-
     fn query(&self, q: &Query, _cancel: &CancelToken) -> Vec<Item> {
         search::search_snapshot(
             &self.snapshot,
@@ -82,7 +78,8 @@ pub(super) fn compute_results(
         matches!(item.kind, Kind::App)
             || !matches!(
                 item.actions.first(),
-                Some(Action::Open(path)) if app_targets.contains(&path.to_ascii_lowercase())
+                Some(Action::Open(path))
+                    if app_targets.contains(&path.to_string_lossy().to_ascii_lowercase())
             )
     });
 
@@ -111,7 +108,7 @@ fn file_item(path: &str, name: &str, is_dir: bool) -> Item {
         score: if is_dir { 8.0 } else { 10.0 },
         kind: if is_dir { Kind::Folder } else { Kind::File },
         actions: vec![
-            Action::Open(path.to_owned()),
+            Action::Open(path.into()),
             Action::RevealInFolder(std::path::PathBuf::from(path)),
             Action::CopyText(path.to_owned()),
         ],

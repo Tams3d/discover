@@ -46,8 +46,10 @@ pub fn render_results<V: 'static>(
                 .rounded_sm()
                 .when(is_selected, |row| row.bg(selection))
                 .on_mouse_move(cx.listener(move |view, _: &MouseMoveEvent, _, cx| {
-                    hover(view, index);
-                    cx.notify();
+                    if index != selected {
+                        hover(view, index);
+                        cx.notify();
+                    }
                 }))
                 .on_mouse_down(
                     MouseButton::Left,

@@ -71,6 +71,24 @@ pub(super) fn spawn_hotkey_listener(
     thread_id: Arc<std::sync::OnceLock<u32>>,
 ) {
     std::thread::spawn(move || {
+        // Publish the thread id only after creating this thread's message
+        // queue, so posted reload messages are never lost
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+
+            // SAFETY: zeroed MSG is valid and a null window asks for this
+            // thread's own message queue
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            // SAFETY: forcing the queue into existence has no side effects
+            let _ = unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+            // SAFETY: returns the calling thread id; no pointers are involved
+            let _ = thread_id.set(unsafe { GetCurrentThreadId() });
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = &thread_id;
+
         let manager = match GlobalHotKeyManager::new() {
             Ok(manager) => manager,
             Err(err) => {
@@ -80,21 +98,16 @@ pub(super) fn spawn_hotkey_listener(
             }
         };
 
-        if let Err(err) = manager.register(hotkey) {
-            let err = AppError::Hotkey(err.to_string());
-            tracing::error!(%err, "failed to register the configured hotkey");
-            return;
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-
-            // SAFETY: returns the calling thread id; no pointers are involved
-            let _ = thread_id.set(unsafe { GetCurrentThreadId() });
-        }
-        #[cfg(not(target_os = "windows"))]
-        let _ = &thread_id;
+        // A failed initial registration keeps the thread alive so later
+        // config changes and periodic retries can register the hotkey
+        let registered = match manager.register(hotkey) {
+            Ok(()) => true,
+            Err(err) => {
+                let err = AppError::Hotkey(err.to_string());
+                tracing::error!(%err, "failed to register the configured hotkey; will retry");
+                false
+            }
+        };
 
         GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
             if event.state != HotKeyState::Pressed {
@@ -112,7 +125,7 @@ pub(super) fn spawn_hotkey_listener(
 
         // RegisterHotKey delivers WM_HOTKEY to this thread's queue, so a
         // blocking message loop is enough - no polling
-        run_message_loop(manager, hotkey, updates);
+        run_message_loop(manager, hotkey, registered, updates);
     });
 }
 
@@ -120,11 +133,37 @@ pub(super) fn spawn_hotkey_listener(
 fn run_message_loop(
     manager: GlobalHotKeyManager,
     mut hotkey: HotKey,
+    mut registered: bool,
     updates: async_channel::Receiver<HotkeyUpdate>,
 ) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+        DispatchMessageW, GetMessageW, KillTimer, MSG, SetTimer, TranslateMessage, WM_TIMER,
     };
+
+    const HOTKEY_RETRY_MS: u32 = 30_000;
+
+    let mut retry_timer = 0usize;
+    let arm_retry = |timer: &mut usize| {
+        if *timer == 0 {
+            // SAFETY: a null window posts WM_TIMER to this thread's queue
+            let id = unsafe { SetTimer(std::ptr::null_mut(), 0, HOTKEY_RETRY_MS, None) };
+            if id != 0 {
+                *timer = id;
+            }
+        }
+    };
+    let cancel_retry = |timer: &mut usize| {
+        if *timer != 0 {
+            // SAFETY: balances the SetTimer call that returned this id
+            unsafe { KillTimer(std::ptr::null_mut(), *timer) };
+            *timer = 0;
+        }
+    };
+
+    process_updates(&manager, &mut hotkey, &mut registered, &updates);
+    if !registered {
+        arm_retry(&mut retry_timer);
+    }
 
     // SAFETY: zeroed MSG is valid for Win32 message APIs
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -142,33 +181,23 @@ fn run_message_loop(
             break;
         }
         if msg.hwnd.is_null() && msg.message == WM_RELOAD_HOTKEY {
-            while let Ok(update) = updates.try_recv() {
-                match update {
-                    HotkeyUpdate::Set(next) => {
-                        if next == hotkey {
-                            continue;
-                        }
-                        if let Err(err) = manager.unregister(hotkey) {
-                            tracing::warn!(%err, "failed to unregister the old hotkey");
-                        }
-                        match manager.register(next) {
-                            Ok(()) => hotkey = next,
-                            Err(err) => {
-                                tracing::error!(%err, "failed to register the new hotkey");
-                                if let Err(err) = manager.register(hotkey) {
-                                    tracing::error!(%err, "failed to restore the old hotkey");
-                                }
-                            }
-                        }
+            process_updates(&manager, &mut hotkey, &mut registered, &updates);
+            if registered {
+                cancel_retry(&mut retry_timer);
+            } else {
+                arm_retry(&mut retry_timer);
+            }
+            continue;
+        }
+        if msg.hwnd.is_null() && msg.message == WM_TIMER {
+            if !registered {
+                match manager.register(hotkey) {
+                    Ok(()) => {
+                        registered = true;
+                        cancel_retry(&mut retry_timer);
                     }
-                    HotkeyUpdate::ReRegister => {
-                        // Registration can be lost across sleep/resume
-                        if let Err(err) = manager.unregister(hotkey) {
-                            tracing::warn!(%err, "failed to unregister the hotkey");
-                        }
-                        if let Err(err) = manager.register(hotkey) {
-                            tracing::error!(%err, "failed to re-register the hotkey");
-                        }
+                    Err(err) => {
+                        tracing::debug!(%err, "hotkey registration retry failed");
                     }
                 }
             }
@@ -180,12 +209,74 @@ fn run_message_loop(
             DispatchMessageW(&msg);
         }
     }
+    cancel_retry(&mut retry_timer);
+}
+
+#[cfg(target_os = "windows")]
+fn process_updates(
+    manager: &GlobalHotKeyManager,
+    hotkey: &mut HotKey,
+    registered: &mut bool,
+    updates: &async_channel::Receiver<HotkeyUpdate>,
+) {
+    while let Ok(update) = updates.try_recv() {
+        match update {
+            HotkeyUpdate::Set(next) => {
+                if next == *hotkey {
+                    if !*registered {
+                        match manager.register(*hotkey) {
+                            Ok(()) => *registered = true,
+                            Err(err) => tracing::warn!(%err, "failed to register the hotkey"),
+                        }
+                    }
+                    continue;
+                }
+                if *registered {
+                    if let Err(err) = manager.unregister(*hotkey) {
+                        tracing::warn!(%err, "failed to unregister the old hotkey");
+                    }
+                    *registered = false;
+                }
+                match manager.register(next) {
+                    Ok(()) => {
+                        *hotkey = next;
+                        *registered = true;
+                    }
+                    Err(err) => {
+                        tracing::error!(%err, "failed to register the new hotkey");
+                        // Restore the previous binding, or keep retrying it
+                        match manager.register(*hotkey) {
+                            Ok(()) => *registered = true,
+                            Err(err) => {
+                                tracing::error!(%err, "failed to restore the old hotkey");
+                                *registered = false;
+                            }
+                        }
+                    }
+                }
+            }
+            HotkeyUpdate::ReRegister => {
+                // Registration can be lost across sleep/resume
+                if *registered {
+                    if let Err(err) = manager.unregister(*hotkey) {
+                        tracing::warn!(%err, "failed to unregister the hotkey");
+                    }
+                    *registered = false;
+                }
+                match manager.register(*hotkey) {
+                    Ok(()) => *registered = true,
+                    Err(err) => tracing::error!(%err, "failed to re-register the hotkey"),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 fn run_message_loop(
     _manager: GlobalHotKeyManager,
     _hotkey: HotKey,
+    _registered: bool,
     _updates: async_channel::Receiver<HotkeyUpdate>,
 ) {
 }

@@ -20,12 +20,13 @@ fn enumerate_packaged_apps(
     shortcut_exes: &std::collections::HashSet<String>,
     shortcut_names: &std::collections::HashSet<String>,
 ) -> windows::core::Result<()> {
-    use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
         BHID_SFObject, FOLDERID_AppsFolder, IEnumIDList, IShellFolder, IShellItem, KF_FLAG_DEFAULT,
         SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHCreateItemWithParent, SHGetKnownFolderItem,
         SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
     };
+
+    use crate::win::TaskMem;
 
     // SAFETY: COM was initialised by the caller
     let folder: IShellItem =
@@ -52,44 +53,38 @@ fn enumerate_packaged_apps(
         let mut child = [std::ptr::null_mut()];
         // SAFETY: one item out slot; the shell allocates the returned pidl
         let hr = unsafe { enumerator.Next(&mut child, None) };
-        let pidl = child[0];
-        if hr.is_err() || pidl.is_null() {
+        if hr.is_err() {
             break;
         }
+        // Own the pidl immediately so every path frees it exactly once
+        let Some(pidl) = TaskMem::new(child[0]) else {
+            break;
+        };
 
         // SAFETY: the pidl is a valid child of the shell folder; the created
         // item holds its own reference
         let item: windows::core::Result<IShellItem> =
-            unsafe { SHCreateItemWithParent(None, &shell_folder, pidl) };
-        // SAFETY: the pidl was allocated by the shell for this call
-        unsafe { CoTaskMemFree(Some(pidl as *const _)) };
+            unsafe { SHCreateItemWithParent(None, &shell_folder, pidl.as_void_ptr().cast()) };
+        drop(pidl);
 
         let Ok(item) = item else {
             continue;
         };
-        // SAFETY: the item is alive; both strings are shell-allocated
-        let (name, aumid) = unsafe {
-            (
-                item.GetDisplayName(SIGDN_NORMALDISPLAY),
-                item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING),
-            )
+        // SAFETY: the item is alive and each returned string is shell-allocated
+        let name = match unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) } {
+            Ok(pointer) => TaskMem::new(pointer.0),
+            Err(_) => None,
         };
-        let (Ok(name), Ok(aumid)) = (name, aumid) else {
+        // SAFETY: the item is alive and each returned string is shell-allocated
+        let aumid = match unsafe { item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) } {
+            Ok(pointer) => TaskMem::new(pointer.0),
+            Err(_) => None,
+        };
+        let (Some(name), Some(aumid)) = (name, aumid) else {
             continue;
         };
-        // SAFETY: both pointers are NUL-terminated UTF-16 strings returned by
-        // the shell
-        let (name_text, aumid_text) = unsafe {
-            (
-                String::from_utf16_lossy(name.as_wide()),
-                String::from_utf16_lossy(aumid.as_wide()),
-            )
-        };
-        // SAFETY: both buffers were allocated by the shell with CoTaskMemAlloc
-        unsafe {
-            CoTaskMemFree(Some(name.0 as *const _));
-            CoTaskMemFree(Some(aumid.0 as *const _));
-        }
+        let name_text = name.to_wide_string_lossy();
+        let aumid_text = aumid.to_wide_string_lossy();
 
         if name_text.is_empty() || aumid_text.is_empty() {
             continue;
@@ -98,7 +93,8 @@ fn enumerate_packaged_apps(
         // by the executable embedded in the AUMID (Microsoft.Office.WINWORD.EXE.15)
         // or by the display name (Figma)
         let aumid_lower = aumid_text.to_ascii_lowercase();
-        if shortcut_names.contains(&name_text.to_lowercase())
+        let name_lower = name_text.to_lowercase();
+        if shortcut_names.contains(&name_lower)
             || shortcut_exes
                 .iter()
                 .any(|exe| aumid_lower.contains(exe.as_str()))
@@ -106,9 +102,10 @@ fn enumerate_packaged_apps(
             continue;
         }
         apps.push(AppEntry {
-            name_lower: name_text.to_lowercase(),
+            name_lower,
             name: name_text,
-            launch: format!("{APPS_FOLDER}{aumid_text}"),
+            launch: format!("{APPS_FOLDER}{aumid_text}").into(),
+            shell: true,
             target: None,
             subtitle: "Windows app".to_owned(),
         });

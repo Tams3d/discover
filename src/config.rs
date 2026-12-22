@@ -4,8 +4,9 @@
 //! defaults and a missing file is created on first run. Parse errors are
 //! reported to the caller instead of panicking
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
@@ -66,6 +67,29 @@ impl Config {
                     "index.{name} has more than {MAX_RULE_ENTRIES} entries"
                 ));
             }
+            if list.iter().any(|entry| {
+                entry.is_empty() || entry.len() > MAX_RULE_ENTRY_LEN || entry.contains('\0')
+            }) {
+                return Err(format!(
+                    "index.{name} entries must be 1..={MAX_RULE_ENTRY_LEN} bytes without NUL"
+                ));
+            }
+        }
+        for pattern in &self.index.exclude_globs {
+            if pattern.len() > MAX_GLOB_LEN {
+                return Err(format!(
+                    "index.exclude_globs entries must be at most {MAX_GLOB_LEN} bytes"
+                ));
+            }
+            let meta = pattern
+                .chars()
+                .filter(|character| matches!(character, '*' | '?' | '[' | ']' | '{' | '}' | '!'))
+                .count();
+            if meta > MAX_GLOB_META {
+                return Err(format!(
+                    "index.exclude_globs patterns may use at most {MAX_GLOB_META} wildcards"
+                ));
+            }
         }
         Ok(())
     }
@@ -81,6 +105,12 @@ const MAX_DEBOUNCE_MS: u64 = 10_000;
 const MAX_RESULTS_LIMIT: usize = 1_000;
 /// Upper bound for each exclusion list
 const MAX_RULE_ENTRIES: usize = 10_000;
+/// Longest accepted entry in each exclusion list
+const MAX_RULE_ENTRY_LEN: usize = 1_024;
+/// Longest accepted glob pattern
+const MAX_GLOB_LEN: usize = 512;
+/// Wildcard/group characters allowed in one glob pattern
+const MAX_GLOB_META: usize = 64;
 
 /// Global hotkeys
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -158,50 +188,9 @@ pub fn load() -> Loaded {
 }
 
 pub(crate) fn load_from(path: &Path) -> Loaded {
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
-            if text.len() as u64 > MAX_CONFIG_BYTES {
-                tracing::error!(path = %path.display(), "config file is too large");
-                return Loaded {
-                    config: Config::default(),
-                    problem: Some(format!(
-                        "{} is larger than {MAX_CONFIG_BYTES} bytes",
-                        path.display()
-                    )),
-                };
-            }
-            match serde_json::from_str::<Config>(&text) {
-                Ok(config) => match config.validate() {
-                    Ok(()) => Loaded {
-                        config,
-                        problem: None,
-                    },
-                    Err(problem) => {
-                        tracing::error!(
-                            %problem,
-                            path = %path.display(),
-                            "invalid config; falling back to defaults"
-                        );
-                        Loaded {
-                            config: Config::default(),
-                            problem: Some(format!("{} is invalid: {problem}", path.display())),
-                        }
-                    }
-                },
-                Err(err) => {
-                    tracing::error!(
-                        %err,
-                        path = %path.display(),
-                        "invalid config; falling back to defaults"
-                    );
-                    Loaded {
-                        config: Config::default(),
-                        problem: Some(format!("{} is invalid: {err}", path.display())),
-                    }
-                }
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+    let text = match read_config_file(path) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
             let config = Config::default();
             if let Err(err) = save_to(path, &config) {
                 tracing::error!(
@@ -215,23 +204,80 @@ pub(crate) fn load_from(path: &Path) -> Loaded {
                 };
             }
             tracing::info!(path = %path.display(), "created the default config");
-            Loaded {
+            return Loaded {
                 config,
                 problem: None,
-            }
+            };
         }
+        Err(err) => {
+            tracing::error!(%err, path = %path.display(), "failed to read the config");
+            return Loaded {
+                config: Config::default(),
+                problem: Some(format!("Cannot read {}: {err}", path.display())),
+            };
+        }
+    };
+
+    match serde_json::from_str::<Config>(&text) {
+        Ok(config) => match config.validate() {
+            Ok(()) => Loaded {
+                config,
+                problem: None,
+            },
+            Err(problem) => {
+                tracing::error!(
+                    %problem,
+                    path = %path.display(),
+                    "invalid config; falling back to defaults"
+                );
+                Loaded {
+                    config: Config::default(),
+                    problem: Some(format!("{} is invalid: {problem}", path.display())),
+                }
+            }
+        },
         Err(err) => {
             tracing::error!(
                 %err,
                 path = %path.display(),
-                "failed to read the config"
+                "invalid config; falling back to defaults"
             );
             Loaded {
                 config: Config::default(),
-                problem: Some(format!("Cannot read {}: {err}", path.display())),
+                problem: Some(format!("{} is invalid: {err}", path.display())),
             }
         }
     }
+}
+
+/// Reads the config file with a hard size cap; `None` means the file is absent
+fn read_config_file(path: &Path) -> std::io::Result<Option<String>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let metadata = file.metadata()?;
+    if metadata.len() > MAX_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file is larger than {MAX_CONFIG_BYTES} bytes"),
+        ));
+    }
+    let mut text = String::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file is larger than {MAX_CONFIG_BYTES} bytes"),
+        ));
+    }
+    Ok(Some(text))
+}
+
+fn save_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    crate::index::lock(LOCK.get_or_init(|| Mutex::new(())))
 }
 
 pub(crate) fn save_to(path: &Path, config: &Config) -> std::io::Result<()> {
@@ -239,7 +285,13 @@ pub(crate) fn save_to(path: &Path, config: &Config) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let text = serde_json::to_string_pretty(config).map_err(std::io::Error::other)?;
-    std::fs::write(path, text)
+    let _guard = save_lock();
+    let tmp = path.with_extension("json.tmp");
+    let result = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Path of the user configuration file

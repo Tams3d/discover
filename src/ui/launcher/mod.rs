@@ -26,7 +26,6 @@ use crate::ui::results::render_results;
 pub struct Launcher {
     input: Entity<InputState>,
     index: Arc<Index>,
-    index_generation: u64,
     apps: Arc<AppProvider>,
     frecency: Arc<FrecencyStore>,
     results: Vec<Item>,
@@ -105,7 +104,6 @@ impl Launcher {
                     break;
                 };
                 this.update(cx, |this, cx| {
-                    this.index_generation = this.index.generation();
                     this.schedule_search(cx);
                 });
             }
@@ -119,7 +117,6 @@ impl Launcher {
         Self {
             input,
             index,
-            index_generation: 0,
             apps,
             frecency,
             results: Vec::new(),
@@ -232,12 +229,15 @@ impl Launcher {
             .actions
             .iter()
             .find(|action| matches!(action, Action::Open(_)))
-            && !path.starts_with(crate::providers::apps::SHELL_PREFIX)
-            && !std::path::Path::new(path).exists()
         {
-            self.status = Some(format!("Not found: {path}"));
-            cx.refresh_windows();
-            return;
+            let display = path.to_string_lossy();
+            if !display.starts_with(crate::providers::apps::SHELL_PREFIX)
+                && !std::path::Path::new(path).exists()
+            {
+                self.status = Some(format!("Not found: {display}"));
+                cx.refresh_windows();
+                return;
+            }
         }
         self.record_launch(&item.id);
         open_item(&item, cx);

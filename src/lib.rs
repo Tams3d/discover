@@ -8,6 +8,8 @@ pub mod usn;
 
 mod single_instance;
 mod tray;
+#[cfg(windows)]
+mod win;
 
 mod autostart;
 mod cache;
