@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::ranking::Kind;
+
 #[derive(Clone, Debug)]
 pub struct Query {
     #[expect(dead_code, reason = "providers only consume the trigger and text")]
@@ -54,6 +56,8 @@ pub struct Item {
     pub title: String,
     pub subtitle: Option<String>,
     pub score: f32,
+    /// What the item represents, used for ranking and dedupe
+    pub kind: Kind,
     pub actions: Vec<Action>,
 }
 

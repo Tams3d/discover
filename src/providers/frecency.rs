@@ -96,17 +96,6 @@ impl FrecencyStore {
         let recency = 1.0 / (1.0 + (age_hours / 24.0));
         1.0 + launches + recency
     }
-
-    #[expect(dead_code, reason = "empty-state suggestions are not wired up yet")]
-    pub fn recent_ids(&self, limit: usize) -> Vec<String> {
-        let mut items = self.entries.iter().collect::<Vec<_>>();
-        items.sort_by_key(|a| std::cmp::Reverse(a.1.last_launch_unix));
-        items
-            .into_iter()
-            .take(limit)
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
 }
 
 /// Deletes the persisted launch history

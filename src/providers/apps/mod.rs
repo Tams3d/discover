@@ -18,11 +18,38 @@ struct AppEntry {
 #[derive(Debug, Default)]
 pub struct AppProvider {
     apps: Vec<AppEntry>,
+    /// Lowercase executable paths these apps launch
+    targets: std::collections::HashSet<String>,
 }
 
 impl AppProvider {
     pub fn load() -> Self {
-        Self { apps: scan_apps() }
+        let (apps, targets) = scan_apps();
+        Self { apps, targets }
+    }
+
+    /// Executable paths already represented by an app entry
+    pub fn targets(&self) -> &std::collections::HashSet<String> {
+        &self.targets
+    }
+}
+
+fn item(app: &AppEntry, score: f32) -> Item {
+    // Packaged apps have no file to reveal, only a shell target
+    let mut actions = vec![
+        Action::Open(app.launch.clone()),
+        Action::CopyText(app.launch.clone()),
+    ];
+    if !app.launch.starts_with("shell:") {
+        actions.insert(1, Action::RevealInFolder(PathBuf::from(&app.launch)));
+    }
+    Item {
+        id: ItemId(format!("app:{}", app.launch)),
+        title: app.name.clone(),
+        subtitle: Some(app.subtitle.clone()),
+        score,
+        kind: Kind::App,
+        actions,
     }
 }
 
@@ -44,21 +71,7 @@ impl Provider for AppProvider {
             let Some(score) = score_app(app, &needle) else {
                 continue;
             };
-            // Packaged apps have no file to reveal, only a shell target
-            let mut actions = vec![
-                Action::Open(app.launch.clone()),
-                Action::CopyText(app.launch.clone()),
-            ];
-            if !app.launch.starts_with("shell:") {
-                actions.insert(1, Action::RevealInFolder(PathBuf::from(&app.launch)));
-            }
-            out.push(Item {
-                id: ItemId(format!("app:{}", app.launch)),
-                title: app.name.clone(),
-                subtitle: Some(app.subtitle.clone()),
-                score,
-                actions,
-            });
+            out.push(item(app, score));
         }
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
         out
@@ -101,7 +114,8 @@ fn is_subsequence(name: &str, needle: &str) -> bool {
         .all(|wanted| it.by_ref().any(|found| found == wanted))
 }
 
-fn scan_apps() -> Vec<AppEntry> {
+/// Collects app entries and the executables they launch
+fn scan_apps() -> (Vec<AppEntry>, std::collections::HashSet<String>) {
     let mut roots = Vec::new();
     if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
         roots.push(appdata.join("Microsoft\\Windows\\Start Menu\\Programs"));
@@ -117,6 +131,7 @@ fn scan_apps() -> Vec<AppEntry> {
     #[cfg(windows)]
     let _com = com_guard();
     let mut shortcut_exes = std::collections::HashSet::new();
+    let mut targets = std::collections::HashSet::new();
     let mut apps = Vec::new();
     for root in roots {
         let walker = ignore::WalkBuilder::new(root)
@@ -145,6 +160,11 @@ fn scan_apps() -> Vec<AppEntry> {
             if ext != "lnk" && ext != "exe" {
                 continue;
             }
+            // Only top-level executables are apps; nested .exe files are
+            // binaries shipped beside an app (helpers, uninstallers)
+            if ext == "exe" && entry.depth() > 1 {
+                continue;
+            }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -157,10 +177,11 @@ fn scan_apps() -> Vec<AppEntry> {
                 } else {
                     Some(path.to_path_buf())
                 };
-                if let Some(exe) =
-                    target.and_then(|target| target.file_name().map(|name| name.to_owned()))
-                {
-                    shortcut_exes.insert(exe.to_string_lossy().to_ascii_lowercase());
+                if let Some(target) = target {
+                    targets.insert(target.to_string_lossy().to_ascii_lowercase());
+                    if let Some(exe) = target.file_name() {
+                        shortcut_exes.insert(exe.to_string_lossy().to_ascii_lowercase());
+                    }
                 }
             }
             let path = path.to_string_lossy().into_owned();
@@ -178,7 +199,7 @@ fn scan_apps() -> Vec<AppEntry> {
 
     apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
     apps.dedup_by(|a, b| a.name_lower == b.name_lower && a.launch == b.launch);
-    apps
+    (apps, targets)
 }
 
 /// Balances COM initialisation for the scanning thread

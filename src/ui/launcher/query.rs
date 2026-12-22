@@ -7,6 +7,7 @@ use crate::index::Snapshot;
 use crate::providers::apps::AppProvider;
 use crate::providers::frecency::FrecencyStore;
 use crate::providers::{Action, CancelToken, Item, ItemId, Provider, Query};
+use crate::ranking::Kind;
 use crate::search;
 
 /// File search as a provider over the current snapshot
@@ -89,12 +90,31 @@ pub(super) fn compute_results(
         item.score += bonus;
     }
 
-    items.sort_by(|a, b| b.score.total_cmp(&a.score));
+    // A raw executable already represented by an app entry is noise
+    let app_targets = apps.targets();
+    items.retain(|item| {
+        matches!(item.kind, Kind::App)
+            || !matches!(
+                item.actions.first(),
+                Some(Action::Open(path)) if app_targets.contains(&path.to_ascii_lowercase())
+            )
+    });
+
+    rank_items(&mut items);
     // The same path can be reached twice (junctions, overlapping sources)
     let mut seen = std::collections::HashSet::new();
     items.retain(|item| seen.insert(item.id.clone()));
     items.truncate(limit);
     items
+}
+
+/// Apps first, then everything by score
+fn rank_items(items: &mut [Item]) {
+    items.sort_by(|a, b| {
+        let a_app = matches!(a.kind, Kind::App);
+        let b_app = matches!(b.kind, Kind::App);
+        b_app.cmp(&a_app).then_with(|| b.score.total_cmp(&a.score))
+    });
 }
 
 fn file_item(path: &str, name: &str, is_dir: bool) -> Item {
@@ -103,6 +123,7 @@ fn file_item(path: &str, name: &str, is_dir: bool) -> Item {
         title: name.to_owned(),
         subtitle: Some(display_path(path, is_dir).into_owned()),
         score: if is_dir { 8.0 } else { 10.0 },
+        kind: if is_dir { Kind::Folder } else { Kind::File },
         actions: vec![
             Action::Open(path.to_owned()),
             Action::RevealInFolder(std::path::PathBuf::from(path)),

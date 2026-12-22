@@ -1,7 +1,7 @@
 #[cfg(windows)]
 #[test]
 fn finds_packaged_apps() {
-    let apps = super::scan_apps();
+    let apps = super::scan_apps().0;
     let packaged = apps
         .iter()
         .filter(|app| app.launch.starts_with("shell:AppsFolder\\"))
