@@ -2,7 +2,7 @@
 //!
 //! The Win32 surface is in this file: opening the volume handle, enumerating
 //! USN records and closing the handle. Parsing is delegated to the pure
-//! [`crate::usn`] module
+//! [`crate::index::usn`] module
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -18,13 +18,13 @@ use windows_sys::Win32::System::Ioctl::{
     FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, MFT_ENUM_DATA_V0, USN_JOURNAL_DATA_V0,
 };
 
-use crate::cache::JournalState;
 use crate::error::CoreError;
 use crate::index::Index;
 use crate::index::build::{RawRow, build_segment};
+use crate::index::cache::JournalState;
 use crate::index::delta::JournalChange;
+use crate::index::usn;
 use crate::rules::{Attributes, Rules};
-use crate::usn;
 
 /// Absolute MFT record of the NTFS volume root
 const ROOT_RECORD: u64 = 5;

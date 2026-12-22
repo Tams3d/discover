@@ -12,6 +12,7 @@ pub enum TrayCommand {
     OpenData,
     ViewLogs,
     RebuildIndex,
+    ToggleAutostart,
     /// The machine resumed from sleep
     Resume,
     ClearCache,
@@ -31,7 +32,7 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, GetCursorPos, GetMessageW, HMENU, IDI_APPLICATION, LoadIconW,
+        DispatchMessageW, GetCursorPos, GetMessageW, HMENU, IDI_APPLICATION, LoadIconW, MF_CHECKED,
         MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW,
         PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
         TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
@@ -51,6 +52,7 @@ mod imp {
             ("Open data folder", TrayCommand::OpenData),
             ("View logs", TrayCommand::ViewLogs),
             ("Rebuild index", TrayCommand::RebuildIndex),
+            ("Start with Windows", TrayCommand::ToggleAutostart),
         ];
         if cfg!(debug_assertions) {
             items.push(("Clear index cache", TrayCommand::ClearCache));
@@ -215,6 +217,8 @@ mod imp {
         }
         let items = menu_items();
         for (position, (label, _)) in items.iter().enumerate() {
+            let checked =
+                *label == "Start with Windows" && crate::platform::autostart::is_enabled();
             // Separator before the last item (Quit)
             if position + 1 == items.len() {
                 // SAFETY: menu is valid; a separator needs no text
@@ -225,8 +229,9 @@ mod imp {
             }
             let label = wide(label);
             let id = u32::try_from(position + 1).expect("menu id fits in u32");
+            let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
             // SAFETY: menu is valid and label is NUL-terminated UTF-16
-            if unsafe { AppendMenuW(menu.0, MF_STRING, id as usize, label.as_ptr()) } == 0 {
+            if unsafe { AppendMenuW(menu.0, flags, id as usize, label.as_ptr()) } == 0 {
                 tracing::error!("failed to add a tray menu entry");
                 return;
             }

@@ -289,7 +289,7 @@ fn shortcut_target(path: &Path) -> Option<PathBuf> {
     let link: IShellLinkW =
         unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
     let file: IPersistFile = link.cast().ok()?;
-    let wide = crate::win::wide_os(path.as_os_str());
+    let wide = crate::platform::win::wide_os(path.as_os_str());
     // SAFETY: wide is a NUL-terminated UTF-16 path that outlives the call
     unsafe { file.Load(PCWSTR(wide.as_ptr()), STGM_READ) }.ok()?;
 
@@ -311,7 +311,9 @@ fn shortcut_target(path: &Path) -> Option<PathBuf> {
         if end == 0 {
             return None;
         }
-        return Some(PathBuf::from(crate::win::from_wide_os(&buffer[..end])));
+        return Some(PathBuf::from(crate::platform::win::from_wide_os(
+            &buffer[..end],
+        )));
     }
 }
 

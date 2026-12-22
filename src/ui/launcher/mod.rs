@@ -16,10 +16,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::index::{self, Index};
-use crate::layout::{RESULT_HEIGHT, ROW_HEIGHT, VISIBLE_RESULTS, WINDOW_WIDTH};
 use crate::providers::apps::AppProvider;
 use crate::providers::frecency::FrecencyStore;
 use crate::providers::{Action, Item, ItemId};
+use crate::ui::layout::{RESULT_HEIGHT, ROW_HEIGHT, VISIBLE_RESULTS, WINDOW_WIDTH};
 use crate::ui::results::render_results;
 
 /// Search bar view for the launcher window
@@ -34,6 +34,8 @@ pub struct Launcher {
     status: Option<String>,
     /// Debounce plus search pipeline; replacing it cancels the old one
     search_task: Option<Task<()>>,
+    /// Height animation; replacing it cancels the previous one
+    resize_task: Option<Task<()>>,
     /// Last height applied to the window, so redundant resizes are skipped
     last_window_height: f32,
     visible: bool,
@@ -123,6 +125,7 @@ impl Launcher {
             selected: 0,
             status: None,
             search_task: None,
+            resize_task: None,
             last_window_height: ROW_HEIGHT,
             visible: false,
             scroll_handle: ScrollHandle::new(),
@@ -315,7 +318,6 @@ impl Launcher {
         let snapshot = self.index.load_full();
         let apps = Arc::clone(&self.apps);
         let frecency = Arc::clone(&self.frecency);
-        let window_handle = self.window_handle;
         let (debounce, limit) = {
             let config = self.config.load();
             (
@@ -342,24 +344,50 @@ impl Launcher {
             let Some(this) = this.upgrade() else {
                 return;
             };
-            let resize = this.update(cx, |this, cx| {
+            this.update(cx, |this, cx| {
                 if this.search_generation.load(Ordering::Relaxed) == generation {
                     this.set_results(results, cx);
                 }
                 let height = this.desired_height();
-                if (this.last_window_height - height).abs() <= f32::EPSILON {
-                    return None;
-                }
-                this.last_window_height = height;
-                Some(height)
+                this.animate_height(height, cx);
             });
-            let Some(height) = resize else {
-                return;
-            };
-            if let Err(err) = cx.update_window(window_handle, |_, window, _| {
-                window.resize(size(px(WINDOW_WIDTH), px(height)));
-            }) {
-                tracing::debug!(?err, "launcher window closed before resizing");
+        }));
+    }
+
+    /// Grows or shrinks the window with an ease-out animation
+    fn animate_height(&mut self, target: f32, cx: &mut Context<Self>) {
+        // Replacing the task cancels the previous animation
+        self.resize_task = None;
+
+        let from = self.last_window_height;
+        if (from - target).abs() <= f32::EPSILON {
+            return;
+        }
+        self.last_window_height = target;
+
+        let window_handle = self.window_handle;
+        let started = std::time::Instant::now();
+        // Seconds for a full resize
+        const DURATION: f32 = 0.22;
+
+        self.resize_task = Some(cx.spawn(async move |_, cx| {
+            loop {
+                let progress = (started.elapsed().as_secs_f32() / DURATION).min(1.0);
+                // Ease-out quint: quick start, gentle settle
+                let eased = 1.0 - (1.0 - progress).powi(5);
+                let height = from + (target - from) * eased;
+                if let Err(err) = cx.update_window(window_handle, |_, window, _| {
+                    window.resize(size(px(WINDOW_WIDTH), px(height)));
+                }) {
+                    tracing::debug!(?err, "launcher window closed during resize");
+                    return;
+                }
+                if progress >= 1.0 {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
             }
         }));
     }

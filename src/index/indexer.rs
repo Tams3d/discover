@@ -4,8 +4,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::cache::{self, JournalState, VolumeJournal};
 use crate::config::{self, Config};
+use crate::index::cache::{self, JournalState, VolumeJournal};
 use crate::rules::Rules;
 
 #[cfg(windows)]

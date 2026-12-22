@@ -13,8 +13,8 @@ use hotkey::{HotkeyUpdater, spawn_hotkey_listener};
 use std::sync::Arc;
 
 use crate::error::AppError;
-use crate::layout::{ROW_HEIGHT, WINDOW_WIDTH};
 use crate::ui::launcher::Launcher;
+use crate::ui::layout::{ROW_HEIGHT, WINDOW_WIDTH};
 
 /// Events that drive the launcher window
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +26,7 @@ enum LauncherSignal {
     OpenData,
     ViewLogs,
     RebuildIndex,
+    ToggleAutostart,
     ClearCache,
     ClearFrecency,
     ClearLogs,
@@ -35,10 +36,9 @@ enum LauncherSignal {
 /// Starts the launcher application
 pub fn run() {
     // A second launch only asks the running instance to show itself
-    let Some(instance) = crate::single_instance::acquire() else {
+    let Some(instance) = crate::platform::single_instance::acquire() else {
         return;
     };
-    crate::autostart::ensure_enabled();
 
     let loaded = crate::config::load();
     if let Some(problem) = &loaded.problem {
@@ -125,26 +125,29 @@ pub fn run() {
 
     // The tray speaks its own command type; bridge it into the signal channel
     let (tray_commands, tray_rx) = async_channel::unbounded();
-    crate::tray::spawn(tray_commands);
+    crate::platform::tray::spawn(tray_commands);
     let bridge_hotkeys = hotkey_updater.clone();
     std::thread::spawn(move || {
         while let Ok(command) = tray_rx.recv_blocking() {
-            if command == crate::tray::TrayCommand::Resume {
+            if command == crate::platform::tray::TrayCommand::Resume {
                 // Hotkeys can be lost across sleep, so register again
                 bridge_hotkeys.re_register();
                 continue;
             }
             let signal = match command {
-                crate::tray::TrayCommand::Show => LauncherSignal::Show,
-                crate::tray::TrayCommand::OpenConfig => LauncherSignal::OpenConfig,
-                crate::tray::TrayCommand::OpenData => LauncherSignal::OpenData,
-                crate::tray::TrayCommand::ViewLogs => LauncherSignal::ViewLogs,
-                crate::tray::TrayCommand::RebuildIndex => LauncherSignal::RebuildIndex,
-                crate::tray::TrayCommand::ClearCache => LauncherSignal::ClearCache,
-                crate::tray::TrayCommand::ClearFrecency => LauncherSignal::ClearFrecency,
-                crate::tray::TrayCommand::ClearLogs => LauncherSignal::ClearLogs,
-                crate::tray::TrayCommand::Resume => continue,
-                crate::tray::TrayCommand::Quit => LauncherSignal::Quit,
+                crate::platform::tray::TrayCommand::Show => LauncherSignal::Show,
+                crate::platform::tray::TrayCommand::OpenConfig => LauncherSignal::OpenConfig,
+                crate::platform::tray::TrayCommand::OpenData => LauncherSignal::OpenData,
+                crate::platform::tray::TrayCommand::ViewLogs => LauncherSignal::ViewLogs,
+                crate::platform::tray::TrayCommand::RebuildIndex => LauncherSignal::RebuildIndex,
+                crate::platform::tray::TrayCommand::ToggleAutostart => {
+                    LauncherSignal::ToggleAutostart
+                }
+                crate::platform::tray::TrayCommand::ClearCache => LauncherSignal::ClearCache,
+                crate::platform::tray::TrayCommand::ClearFrecency => LauncherSignal::ClearFrecency,
+                crate::platform::tray::TrayCommand::ClearLogs => LauncherSignal::ClearLogs,
+                crate::platform::tray::TrayCommand::Resume => continue,
+                crate::platform::tray::TrayCommand::Quit => LauncherSignal::Quit,
             };
             if signals.send_blocking(signal).is_err() {
                 break;
@@ -213,13 +216,13 @@ fn open_launcher_window(
                 round_window_corners(window);
             }
 
-            crate::theme::apply(window, cx, config.load().ui.theme);
+            crate::ui::theme::apply(window, cx, config.load().ui.theme);
             // Read the preference when the appearance changes, so a reloaded
             // config is honoured instead of the startup value
             let theme_config = std::sync::Arc::clone(&config);
             window
                 .observe_window_appearance(move |window, cx| {
-                    crate::theme::apply(window, cx, theme_config.load().ui.theme);
+                    crate::ui::theme::apply(window, cx, theme_config.load().ui.theme);
                 })
                 .detach();
 
@@ -262,7 +265,7 @@ fn spawn_toggle_listener(
                     cx.update(|cx| {
                         if let Err(err) = window_handle.update(cx, |_, window, cx| {
                             let preference = config.load().ui.theme;
-                            crate::theme::apply(window, cx, preference);
+                            crate::ui::theme::apply(window, cx, preference);
                             launcher.update(cx, |launcher, cx| launcher.on_config_changed(cx));
                         }) {
                             tracing::error!(?err, "failed to apply the reloaded config");
@@ -282,7 +285,10 @@ fn spawn_toggle_listener(
                         launcher.update(cx, |launcher, cx| launcher.request_rescan(cx));
                     });
                 }
-                LauncherSignal::ClearCache => match crate::cache::clear() {
+                LauncherSignal::ToggleAutostart => {
+                    crate::platform::autostart::set(!crate::platform::autostart::is_enabled());
+                }
+                LauncherSignal::ClearCache => match crate::index::cache::clear() {
                     Ok(()) => tracing::info!("index cache cleared"),
                     Err(err) => tracing::error!(%err, "failed to clear the index cache"),
                 },

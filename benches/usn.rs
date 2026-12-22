@@ -4,7 +4,7 @@ use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
-use discover::usn::Records;
+use discover::index::usn::Records;
 
 /// Builds a buffer of `records` V2 records after the 8-byte header
 fn synthetic_buffer(records: usize) -> Vec<u8> {

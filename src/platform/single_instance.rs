@@ -12,7 +12,7 @@ mod imp {
         CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForSingleObject,
     };
 
-    use crate::win::OwnedHandle;
+    use crate::platform::win::OwnedHandle;
 
     /// Keeps the first instance alive for the process lifetime
     pub struct InstanceGuard {
@@ -32,7 +32,7 @@ mod imp {
     /// Returns a guard for the first instance, or `None` after signalling the
     /// running instance to show itself
     pub fn acquire() -> Option<InstanceGuard> {
-        let mutex_name = crate::win::wide(crate::identity::INSTANCE_MUTEX);
+        let mutex_name = crate::platform::win::wide(crate::identity::INSTANCE_MUTEX);
         // SAFETY: the name is NUL-terminated UTF-16, attributes are null and
         // the mutex starts unowned
         let mutex_raw = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
@@ -50,7 +50,7 @@ mod imp {
         };
         let already_running = last_error == ERROR_ALREADY_EXISTS;
 
-        let show_name = crate::win::wide(crate::identity::SHOW_EVENT);
+        let show_name = crate::platform::win::wide(crate::identity::SHOW_EVENT);
         // SAFETY: the name is NUL-terminated UTF-16, attributes are null and
         // the event starts unsignalled
         let show =

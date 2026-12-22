@@ -47,8 +47,8 @@ fn shell_open(path: &std::ffi::OsStr) {
         tracing::warn!(hr, "failed to initialize COM before opening a path");
     }
 
-    let op = crate::win::wide("open");
-    let path_w = crate::win::wide_os(path);
+    let op = crate::platform::win::wide("open");
+    let path_w = crate::platform::win::wide_os(path);
     // SAFETY: all strings are NUL-terminated UTF-16 buffers that outlive the call
     let code = unsafe {
         ShellExecuteW(
@@ -90,7 +90,7 @@ fn shell_open(path: &std::ffi::OsStr) {
             }
         }
     }
-    let err = AppError::Shell(code as i32);
+    let err = AppError::shell(code as i32, path.to_string_lossy());
     tracing::error!(%err, path = %Path::new(path).display(), "failed to open path");
 }
 
@@ -123,7 +123,7 @@ fn explorer_path() -> std::path::PathBuf {
         }
         let len = len as usize;
         if len < size {
-            break std::path::PathBuf::from(crate::win::from_wide_os(&buffer));
+            break std::path::PathBuf::from(crate::platform::win::from_wide_os(&buffer));
         }
         if len >= 32_768 {
             break fallback();

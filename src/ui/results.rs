@@ -4,8 +4,8 @@ use gpui_kit::{
     App, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle, Window, div, px,
 };
 
-use crate::layout::RESULT_HEIGHT;
 use crate::providers::Item;
+use crate::ui::layout::RESULT_HEIGHT;
 
 /// Renders the scrollable result list. Rows are direct children of the scroll
 /// container so `ScrollHandle::scroll_to_item` can target them by index

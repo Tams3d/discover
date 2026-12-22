@@ -240,5 +240,5 @@ fn read_i64(bytes: &[u8], offset: usize) -> Option<i64> {
 }
 
 #[cfg(test)]
-#[path = "tests/usn.rs"]
+#[path = "../tests/usn.rs"]
 mod tests;

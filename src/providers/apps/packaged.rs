@@ -26,7 +26,7 @@ fn enumerate_packaged_apps(
         SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
     };
 
-    use crate::win::TaskMem;
+    use crate::platform::win::TaskMem;
 
     // SAFETY: COM was initialised by the caller
     let folder: IShellItem =

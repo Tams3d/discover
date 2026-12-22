@@ -4,8 +4,10 @@
 //! from the parent links in [`Snapshot::path`] only when a result is shown
 
 pub mod build;
+pub mod cache;
 pub mod delta;
 pub mod roots;
+pub mod usn;
 pub mod walk;
 
 #[cfg(windows)]

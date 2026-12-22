@@ -5,9 +5,9 @@
 
 use std::path::PathBuf;
 
-/// Display name used in the UI, the registry and logs
+/// Display name used in the UI, the registry, folders and logs
 pub const APP_NAME: &str = "Discover";
-/// Lowercase name used for directories, files and keys
+/// Lowercase name used for file names, keys and thread names
 pub const APP_SLUG: &str = "discover";
 
 /// Named mutex that keeps a single launcher running
@@ -28,7 +28,7 @@ pub const CACHE_FILE: &str = "index-cache.bin";
 /// Launch history
 pub const FRECENCY_FILE: &str = "frecency.tsv";
 
-/// `%LOCALAPPDATA%\discover`: index, logs and launch history
+/// `%LOCALAPPDATA%\Discover`: index, logs and launch history
 pub fn local_data_dir() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -36,14 +36,14 @@ pub fn local_data_dir() -> Option<PathBuf> {
             std::env::var_os("USERPROFILE")
                 .map(|profile| PathBuf::from(profile).join("AppData").join("Local"))
         })?;
-    Some(base.join(APP_SLUG))
+    Some(base.join(APP_NAME))
 }
 
-/// `%APPDATA%\discover`: user configuration
+/// `%APPDATA%\Discover`: user configuration
 pub fn roaming_config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| {
         std::env::var_os("USERPROFILE")
             .map(|profile| PathBuf::from(profile).join("AppData").join("Roaming"))
     })?;
-    Some(base.join(APP_SLUG))
+    Some(base.join(APP_NAME))
 }

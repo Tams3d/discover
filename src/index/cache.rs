@@ -532,5 +532,5 @@ fn read_u64_vec(reader: &mut Reader<'_>, count: usize) -> Option<Vec<u64>> {
 }
 
 #[cfg(test)]
-#[path = "tests/cache.rs"]
+#[path = "../tests/cache.rs"]
 mod tests;
