@@ -1,1 +1,9 @@
+# Build output
 /target
+/dist
+
+# Windows and editor noise
+Thumbs.db
+desktop.ini
+.DS_Store
+.vs/
