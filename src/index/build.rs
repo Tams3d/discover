@@ -217,7 +217,7 @@ pub fn build_segment(
     for entry in kept {
         let source = rows[entry.node].key;
         let name = std::mem::take(&mut rows[entry.node].name);
-        let name_lower = name.to_lowercase();
+        let name_lower = crate::text::lowercase(&name);
         let parent = entry
             .parent_local
             .map_or(0, |local| start + RowId::from(local));

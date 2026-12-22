@@ -143,7 +143,7 @@ pub fn scan_root(
         let flags = RowFlags::default()
             .with_priority(priority)
             .with_directory(is_dir);
-        builder.push(id, parent, flags, &name, &name.to_lowercase());
+        builder.push(id, parent, flags, &name, &crate::text::lowercase(&name));
 
         if builder.len() >= BATCH_SIZE {
             index.publish(builder.finish());
@@ -159,7 +159,13 @@ pub fn scan_root(
         let flags = RowFlags::default()
             .with_priority(priority)
             .with_directory(true);
-        builder.push(id, row.parent, flags, &row.name, &row.name.to_lowercase());
+        builder.push(
+            id,
+            row.parent,
+            flags,
+            &row.name,
+            &crate::text::lowercase(&row.name),
+        );
         if builder.len() >= BATCH_SIZE {
             index.publish(builder.finish());
             builder = SegmentBuilder::new();

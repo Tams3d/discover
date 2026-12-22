@@ -316,7 +316,7 @@ pub fn build_delta(
                     row.parent,
                     row.flags,
                     &name,
-                    &name.to_lowercase(),
+                    &crate::text::lowercase(&name),
                     row.source,
                 );
             }

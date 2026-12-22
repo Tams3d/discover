@@ -408,15 +408,7 @@ fn lowercase_set(values: &[String]) -> HashSet<String> {
 }
 
 fn lower_name(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.is_ascii() {
-        if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            std::borrow::Cow::Owned(name.to_ascii_lowercase())
-        } else {
-            std::borrow::Cow::Borrowed(name)
-        }
-    } else {
-        std::borrow::Cow::Owned(name.to_lowercase())
-    }
+    crate::text::lowercase(name)
 }
 
 fn normalize_path(path: &str) -> String {

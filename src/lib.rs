@@ -20,6 +20,7 @@ mod layout;
 mod providers;
 mod ranking;
 mod rules;
+mod text;
 mod theme;
 mod ui;
 mod watcher;
