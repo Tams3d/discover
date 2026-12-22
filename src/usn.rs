@@ -82,9 +82,10 @@ impl UsnRecord<'_> {
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect::<Vec<_>>();
-        String::from_utf16_lossy(&units)
+            .map(|pair| u16::from_le_bytes(*pair));
+        char::decode_utf16(units)
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
     }
 }
 
@@ -130,52 +131,63 @@ pub fn next_file_reference(buffer: &[u8]) -> Option<u64> {
     read_u64(buffer, 0)
 }
 
+/// The next USN to resume reading from: the first 8 bytes of the buffer
+pub fn next_usn(buffer: &[u8]) -> Option<i64> {
+    read_i64(buffer, 0)
+}
+
 fn parse_record(bytes: &[u8]) -> Option<UsnRecord<'_>> {
     let major_version = read_u16(bytes, 4)?;
-    let fields = match major_version {
+    let (fields, header_size) = match major_version {
         2 => {
             if bytes.len() < V2_HEADER {
                 return None;
             }
-            Fields {
-                file: FileReference::new(read_u64(bytes, 8)?, 0),
-                parent: FileReference::new(read_u64(bytes, 16)?, 0),
-                usn: read_i64(bytes, 24)?,
-                timestamp: read_i64(bytes, 32)?,
-                reason: read_u32(bytes, 40)?,
-                source_info: read_u32(bytes, 44)?,
-                security_id: read_u32(bytes, 48)?,
-                attributes: read_u32(bytes, 52)?,
-                name_length: read_u16(bytes, 56)? as usize,
-                name_offset: read_u16(bytes, 58)? as usize,
-            }
+            (
+                Fields {
+                    file: FileReference::new(read_u64(bytes, 8)?, 0),
+                    parent: FileReference::new(read_u64(bytes, 16)?, 0),
+                    usn: read_i64(bytes, 24)?,
+                    timestamp: read_i64(bytes, 32)?,
+                    reason: read_u32(bytes, 40)?,
+                    source_info: read_u32(bytes, 44)?,
+                    security_id: read_u32(bytes, 48)?,
+                    attributes: read_u32(bytes, 52)?,
+                    name_length: read_u16(bytes, 56)? as usize,
+                    name_offset: read_u16(bytes, 58)? as usize,
+                },
+                V2_HEADER,
+            )
         }
         3 => {
             if bytes.len() < V3_HEADER {
                 return None;
             }
-            Fields {
-                file: FileReference::new(read_u64(bytes, 8)?, read_u64(bytes, 16)?),
-                parent: FileReference::new(read_u64(bytes, 24)?, read_u64(bytes, 32)?),
-                usn: read_i64(bytes, 40)?,
-                timestamp: read_i64(bytes, 48)?,
-                reason: read_u32(bytes, 56)?,
-                source_info: read_u32(bytes, 60)?,
-                security_id: read_u32(bytes, 64)?,
-                attributes: read_u32(bytes, 68)?,
-                name_length: read_u16(bytes, 72)? as usize,
-                name_offset: read_u16(bytes, 74)? as usize,
-            }
+            (
+                Fields {
+                    file: FileReference::new(read_u64(bytes, 8)?, read_u64(bytes, 16)?),
+                    parent: FileReference::new(read_u64(bytes, 24)?, read_u64(bytes, 32)?),
+                    usn: read_i64(bytes, 40)?,
+                    timestamp: read_i64(bytes, 48)?,
+                    reason: read_u32(bytes, 56)?,
+                    source_info: read_u32(bytes, 60)?,
+                    security_id: read_u32(bytes, 64)?,
+                    attributes: read_u32(bytes, 68)?,
+                    name_length: read_u16(bytes, 72)? as usize,
+                    name_offset: read_u16(bytes, 74)? as usize,
+                },
+                V3_HEADER,
+            )
         }
         _ => return None,
     };
 
-    // Names are UTF-16LE code units
+    // Names are UTF-16LE code units and cannot overlap the record header
     if fields.name_length % 2 != 0 {
         return None;
     }
     let name_end = fields.name_offset.checked_add(fields.name_length)?;
-    if fields.name_offset < COMMON_HEADER || name_end > bytes.len() {
+    if fields.name_offset < header_size || name_end > bytes.len() {
         return None;
     }
 

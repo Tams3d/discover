@@ -45,25 +45,49 @@ pub fn scan_root(
         .git_global(false)
         .git_exclude(false)
         .filter_entry(move |entry| {
+            // Index names and paths are UTF-8 strings; a lossy conversion
+            // would index a path that can never be reopened, so skip entries
+            // with native names that cannot round-trip
+            let Some(entry_path) = entry.path().to_str() else {
+                return false;
+            };
             if entry.depth() == 0 {
                 return true;
             }
-            let entry_path = entry.path().to_string_lossy().into_owned();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-            let info = entry_info(entry);
-            let priority = root_priority || is_priority_path(&entry_path, &filter_prefixes);
+            let Some(name) = entry.file_name().to_str() else {
+                return false;
+            };
+            let Some(info) = entry_info(entry) else {
+                // Fail closed when metadata is unavailable: skipping the
+                // entry avoids descending into an unknown reparse point or
+                // indexing an unknown hidden/system directory
+                return false;
+            };
+            let is_dir = info.is_dir || entry.file_type().is_some_and(|kind| kind.is_dir());
+            let priority = root_priority || is_priority_path(entry_path, &filter_prefixes);
 
-            match filter_rules.decide(&entry_path, &name, is_dir, info.attributes, priority) {
+            match filter_rules.decide(entry_path, name, is_dir, info.attributes, priority) {
                 // Never descend into junctions or symlinked directories:
                 // their contents are indexed under the real path
                 Decision::Keep if is_dir && info.is_reparse => {
-                    push_pruned_row(&filter_stack, &filter_buffered, entry, entry_path, name);
+                    push_pruned_row(
+                        &filter_stack,
+                        &filter_buffered,
+                        entry,
+                        entry_path.to_owned(),
+                        name.to_owned(),
+                    );
                     false
                 }
                 Decision::Keep => true,
                 Decision::Prune => {
-                    push_pruned_row(&filter_stack, &filter_buffered, entry, entry_path, name);
+                    push_pruned_row(
+                        &filter_stack,
+                        &filter_buffered,
+                        entry,
+                        entry_path.to_owned(),
+                        name.to_owned(),
+                    );
                     false
                 }
                 Decision::Drop => false,
@@ -81,16 +105,25 @@ pub fn scan_root(
             }
         };
         let depth = item.depth();
-        let entry_path = item.path().to_string_lossy().into_owned();
+        let Some(entry_path) = item.path().to_str().map(str::to_owned) else {
+            continue;
+        };
         let name = if depth == 0 {
             entry_path.trim_end_matches('\\').to_owned()
         } else {
-            match item.path().file_name() {
-                Some(name) => name.to_string_lossy().into_owned(),
+            match item.path().file_name().and_then(|name| name.to_str()) {
+                Some(name) => name.to_owned(),
                 None => continue,
             }
         };
-        let is_dir = item.file_type().is_some_and(|kind| kind.is_dir());
+        let is_dir = if depth == 0 {
+            // The root skips the filter-entry metadata probe
+            entry_info(&item)
+                .map(|info| info.is_dir)
+                .unwrap_or_else(|| item.file_type().is_some_and(|kind| kind.is_dir()))
+        } else {
+            item.file_type().is_some_and(|kind| kind.is_dir())
+        };
 
         let (parent, id) = {
             let mut stack = lock(&stack);
@@ -140,39 +173,56 @@ pub fn scan_root(
 #[derive(Default)]
 struct EntryInfo {
     attributes: Attributes,
+    /// Directory bit from metadata; also correct for directory links
+    is_dir: bool,
     /// Junction, symlink or other reparse point
     is_reparse: bool,
 }
 
 #[cfg(windows)]
-fn entry_info(entry: &ignore::DirEntry) -> EntryInfo {
+fn entry_info(entry: &ignore::DirEntry) -> Option<EntryInfo> {
     use std::os::windows::fs::MetadataExt;
 
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_SYSTEM,
     };
 
-    match entry.metadata() {
-        Ok(meta) => {
-            let attributes = meta.file_attributes();
-            EntryInfo {
-                attributes: Attributes {
-                    hidden: attributes & FILE_ATTRIBUTE_HIDDEN != 0,
-                    system: attributes & FILE_ATTRIBUTE_SYSTEM != 0,
-                },
-                is_reparse: attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
-            }
-        }
+    let meta = match entry.metadata() {
+        Ok(meta) => meta,
         Err(err) => {
             tracing::debug!(%err, path = %entry.path().display(), "failed to read entry metadata");
-            EntryInfo::default()
+            // The entry's own metadata still tells us whether it is a
+            // directory or a reparse point
+            match std::fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    tracing::debug!(%err, path = %entry.path().display(), "failed to read link metadata");
+                    return None;
+                }
+            }
         }
-    }
+    };
+
+    let attributes = meta.file_attributes();
+    Some(EntryInfo {
+        attributes: Attributes {
+            hidden: attributes & FILE_ATTRIBUTE_HIDDEN != 0,
+            system: attributes & FILE_ATTRIBUTE_SYSTEM != 0,
+        },
+        is_dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+        is_reparse: attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || entry.file_type().is_some_and(|kind| kind.is_symlink()),
+    })
 }
 
 #[cfg(not(windows))]
-fn entry_info(_entry: &ignore::DirEntry) -> EntryInfo {
-    EntryInfo::default()
+fn entry_info(entry: &ignore::DirEntry) -> Option<EntryInfo> {
+    Some(EntryInfo {
+        attributes: Attributes::default(),
+        is_dir: entry.file_type().is_some_and(|kind| kind.is_dir()),
+        is_reparse: entry.file_type().is_some_and(|kind| kind.is_symlink()),
+    })
 }
 
 fn push_pruned_row(

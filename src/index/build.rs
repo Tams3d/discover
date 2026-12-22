@@ -48,34 +48,45 @@ pub fn build_segment(
     rules: &Rules,
     priority_prefixes: &[String],
     ids: &RowIds,
-    rows: Vec<RawRow>,
+    mut rows: Vec<RawRow>,
 ) -> Segment {
     let count = rows.len();
     if count == 0 {
         return SegmentBuilder::new().finish();
     }
+    assert!(
+        u32::try_from(count).is_ok(),
+        "raw row count exceeds the 4 GiB index segment limit"
+    );
 
     let mut lookup: HashMap<u64, u32> = HashMap::with_capacity(count);
     for (position, row) in rows.iter().enumerate() {
-        lookup.insert(row.key, position as u32);
+        let position = u32::try_from(position).expect("row index fits in u32");
+        lookup.insert(row.key, position);
     }
 
     // Children in compressed sparse row form, and the roots of the forest
     let mut offsets = vec![0u32; count + 1];
     let mut roots = Vec::new();
     for (position, row) in rows.iter().enumerate() {
+        let position = u32::try_from(position).expect("row index fits in u32");
         if row.parent == 0 || row.parent == row.key {
-            roots.push(position as u32);
+            roots.push(position);
             continue;
         }
         match lookup.get(&row.parent) {
-            Some(&parent) => offsets[parent as usize + 1] += 1,
+            Some(&parent) => {
+                let slot = &mut offsets[parent as usize + 1];
+                *slot = slot.checked_add(1).expect("child count fits in u32");
+            }
             // Orphaned record: keep it reachable as a root
-            None => roots.push(position as u32),
+            None => roots.push(position),
         }
     }
     for position in 0..count {
-        offsets[position + 1] += offsets[position];
+        offsets[position + 1] = offsets[position + 1]
+            .checked_add(offsets[position])
+            .expect("child offset fits in u32");
     }
     let mut cursor = offsets.clone();
     let mut children = vec![0u32; offsets[count] as usize];
@@ -87,11 +98,10 @@ pub fn build_segment(
             continue;
         }
         let slot = &mut cursor[parent as usize];
-        children[*slot as usize] = position as u32;
+        children[*slot as usize] = u32::try_from(position).expect("row index fits in u32");
         *slot += 1;
     }
 
-    let mut rows = rows;
     // 0 = unknown, 1 = reachable, 2 = excluded (dropped or below a pruned row)
     let mut state = vec![0u8; count];
     let mut kept: Vec<Kept> = Vec::new();
@@ -167,7 +177,8 @@ pub fn build_segment(
                 match decision {
                     Decision::Keep | Decision::Prune => {
                         state[node] = if decision == Decision::Keep { 1 } else { 2 };
-                        let local = kept.len() as u32;
+                        let local = u32::try_from(kept.len())
+                            .expect("kept row count exceeds the 4 GiB index segment limit");
                         kept.push(Kept {
                             node,
                             parent_local,
@@ -183,7 +194,7 @@ pub fn build_segment(
                                 stack.push(Step::Enter {
                                     node: child,
                                     parent_local: Some(local),
-                                    depth: depth + 1,
+                                    depth: depth.saturating_add(1),
                                 });
                             }
                         }
@@ -197,6 +208,10 @@ pub fn build_segment(
         }
     }
 
+    // Tree construction structures are dead now; release them before the
+    // output builder allocates its arenas
+    drop((lookup, offsets, cursor, children, roots, state, stack, path));
+
     let start = ids.allocate_many(kept.len());
     let mut builder = SegmentBuilder::new();
     for entry in kept {
@@ -206,7 +221,7 @@ pub fn build_segment(
         let parent = entry
             .parent_local
             .map_or(0, |local| start + RowId::from(local));
-        let key = start + builder.len() as RowId;
+        let key = start + RowId::try_from(builder.len()).expect("builder index fits in RowId");
         builder.push_sourced(key, parent, entry.flags, &name, &name_lower, source);
     }
     builder.finish()

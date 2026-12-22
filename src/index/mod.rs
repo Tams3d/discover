@@ -16,7 +16,8 @@ mod indexer;
 #[doc(inline)]
 pub use indexer::{persist, spawn_indexer};
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -226,9 +227,34 @@ impl Segment {
         sources: Vec<u64>,
         names: Vec<u8>,
         name_offsets: Vec<u32>,
-    ) -> Self {
-        let (names_lower, lower_offsets) = lowercase_arena(&names, &name_offsets);
-        Self {
+    ) -> Result<Self, &'static str> {
+        let row_count = keys.len();
+        if parents.len() != row_count
+            || flags.len() != row_count
+            || sources.len() != row_count
+            || name_offsets.len() != row_count.checked_add(1).ok_or("too many rows")?
+        {
+            return Err("row columns differ in length");
+        }
+        if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("row keys are not strictly increasing");
+        }
+        if flags.iter().any(|flag| flag.bits() & !0b11 != 0) {
+            return Err("invalid row flags");
+        }
+        if name_offsets.first().copied() != Some(0)
+            || name_offsets
+                .last()
+                .copied()
+                .and_then(|len| usize::try_from(len).ok())
+                != Some(names.len())
+            || name_offsets.windows(2).any(|pair| pair[0] >= pair[1]) && row_count > 0
+        {
+            return Err("invalid name offsets");
+        }
+        let (names_lower, lower_offsets) =
+            lowercase_arena(&names, &name_offsets).ok_or("invalid or oversized name arena")?;
+        Ok(Self {
             epoch: 0,
             dead: vec![false; keys.len()],
             keys,
@@ -239,17 +265,20 @@ impl Segment {
             name_offsets,
             names_lower,
             lower_offsets,
-        }
+        })
     }
 }
 
 /// Builds the lowercase name arena in parallel chunks of rows
-fn lowercase_arena(names: &[u8], name_offsets: &[u32]) -> (Vec<u8>, Vec<u32>) {
+///
+/// Returns `None` when the cached offsets are invalid, the names are not UTF-8,
+/// or the lowercased arena would exceed the on-disk `u32` offset range
+fn lowercase_arena(names: &[u8], name_offsets: &[u32]) -> Option<(Vec<u8>, Vec<u32>)> {
     const CHUNK: usize = 4_096;
 
-    let rows = name_offsets.len().saturating_sub(1);
+    let rows = name_offsets.len().checked_sub(1)?;
     if rows == 0 {
-        return (Vec::new(), vec![0]);
+        return Some((Vec::new(), vec![0]));
     }
     let chunks = (0..rows)
         .step_by(CHUNK)
@@ -261,31 +290,36 @@ fn lowercase_arena(names: &[u8], name_offsets: &[u32]) -> (Vec<u8>, Vec<u32>) {
             let mut bytes = Vec::new();
             let mut offsets = Vec::with_capacity(range.len());
             for row in range.clone() {
-                offsets.push(bytes.len() as u32);
-                let start = name_offsets[row] as usize;
-                let end = name_offsets[row + 1] as usize;
-                // Names are written from `&str`, so the arena is valid UTF-8
-                let name = std::str::from_utf8(&names[start..end]).unwrap_or_default();
+                let offset = u32::try_from(bytes.len()).ok()?;
+                offsets.push(offset);
+                let start = usize::try_from(*name_offsets.get(row)?).ok()?;
+                let end = usize::try_from(*name_offsets.get(row + 1)?).ok()?;
+                let name = std::str::from_utf8(names.get(start..end)?).ok()?;
                 if name.is_ascii() {
                     bytes.extend(name.bytes().map(|byte| byte.to_ascii_lowercase()));
                 } else {
                     bytes.extend_from_slice(name.to_lowercase().as_bytes());
                 }
+                u32::try_from(bytes.len()).ok()?;
             }
-            (bytes, offsets)
+            Some((bytes, offsets))
         })
-        .collect::<Vec<_>>();
+        .collect::<Option<Vec<_>>>()?;
 
-    let total = lowered.iter().map(|(bytes, _)| bytes.len()).sum();
+    let total = lowered
+        .iter()
+        .try_fold(0usize, |total, (bytes, _)| total.checked_add(bytes.len()))?;
     let mut names_lower = Vec::with_capacity(total);
     let mut lower_offsets = Vec::with_capacity(rows + 1);
     for (bytes, offsets) in lowered {
-        let base = names_lower.len() as u32;
-        lower_offsets.extend(offsets.into_iter().map(|offset| offset + base));
+        let base = u32::try_from(names_lower.len()).ok()?;
+        for offset in offsets {
+            lower_offsets.push(offset.checked_add(base)?);
+        }
         names_lower.extend_from_slice(&bytes);
     }
-    lower_offsets.push(names_lower.len() as u32);
-    (names_lower, lower_offsets)
+    lower_offsets.push(u32::try_from(names_lower.len()).ok()?);
+    Some((names_lower, lower_offsets))
 }
 
 /// A borrowed row
@@ -313,8 +347,8 @@ impl<'a> RowRef<'a> {
 
     /// Original-case file name
     pub fn name(self) -> &'a str {
-        // Names are written from `&str`, so the arena is always valid UTF-8
-        std::str::from_utf8(self.name_bytes()).unwrap_or_default()
+        // Builders only accept `&str` and the cache rejects invalid UTF-8
+        std::str::from_utf8(self.name_bytes()).expect("segment names are valid UTF-8")
     }
 
     /// Original-case name bytes, skipping the UTF-8 validation of the hot scan
@@ -327,8 +361,9 @@ impl<'a> RowRef<'a> {
 
     /// Lowercase file name used for matching
     pub fn name_lower(self) -> &'a str {
-        // Lowercased names are written from `&str`, so the arena is valid UTF-8
-        std::str::from_utf8(self.name_lower_bytes()).unwrap_or_default()
+        // Lowercased names are derived from valid UTF-8 and stay valid UTF-8
+        std::str::from_utf8(self.name_lower_bytes())
+            .expect("lowercase segment names are valid UTF-8")
     }
 
     /// Lowercase name bytes, skipping the UTF-8 validation of the hot scan
@@ -402,6 +437,8 @@ impl SegmentBuilder {
     }
 
     /// Appends one row with the source key it came from
+    ///
+    /// Panics when the name arena would exceed the 4 GiB `u32` offset range
     pub fn push_sourced(
         &mut self,
         key: RowId,
@@ -411,15 +448,27 @@ impl SegmentBuilder {
         name_lower: &str,
         source: u64,
     ) {
+        let name_offset = self
+            .names
+            .len()
+            .checked_add(name.len())
+            .and_then(|len| u32::try_from(len).ok())
+            .expect("original name arena exceeds the 4 GiB segment limit");
+        let lower_offset = self
+            .names_lower
+            .len()
+            .checked_add(name_lower.len())
+            .and_then(|len| u32::try_from(len).ok())
+            .expect("lowercase name arena exceeds the 4 GiB segment limit");
         self.keys.push(key);
         self.parents.push(parent);
         self.flags.push(flags);
         self.dead.push(false);
         self.sources.push(source);
         self.names.extend_from_slice(name.as_bytes());
-        self.name_offsets.push(self.names.len() as u32);
+        self.name_offsets.push(name_offset);
         self.names_lower.extend_from_slice(name_lower.as_bytes());
-        self.lower_offsets.push(self.names_lower.len() as u32);
+        self.lower_offsets.push(lower_offset);
     }
 
     /// Appends a tombstone that removes an older row with the same key
@@ -459,14 +508,17 @@ impl SegmentBuilder {
     }
 }
 
-/// An immutable view of the index. Segments are kept ordered by first key
 /// An immutable view of the index
 ///
-/// Base segments are ordered by first key and have disjoint key ranges
-/// Deltas are newer, may overlap the base, and resolve newest first
+/// Base segments are ordered by first key. Their key ranges are usually
+/// disjoint, but concurrent scan roots can interleave ids, so lookups use the
+/// running maximum of each segment's last key. Deltas are newer, may overlap
+/// the base, and resolve newest first
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     base: Vec<Arc<Segment>>,
+    /// `max_last[i]` is the largest last key among `base[..=i]`
+    max_last: Vec<RowId>,
     deltas: Vec<Arc<Segment>>,
 }
 
@@ -487,6 +539,18 @@ impl Snapshot {
             .base
             .partition_point(|existing| existing.first_key().is_some_and(|key| key < first));
         self.base.insert(position, segment);
+
+        // Refresh the running maximum from the insertion point on
+        self.max_last.resize(self.base.len(), 0);
+        let mut running = if position == 0 {
+            0
+        } else {
+            self.max_last[position - 1]
+        };
+        for position in position..self.base.len() {
+            running = running.max(self.base[position].last_key().unwrap_or(0));
+            self.max_last[position] = running;
+        }
     }
 
     /// True when deltas still overlap the base
@@ -536,18 +600,30 @@ impl Snapshot {
         let position = self
             .base
             .partition_point(|segment| segment.first_key().is_some_and(|first| first <= id));
-        let segment = self.base.get(position.checked_sub(1)?)?;
-        segment.row(id)
+        // Walk back over every segment whose range can still hold `id`
+        let mut candidate = position;
+        while candidate > 0 {
+            candidate -= 1;
+            if self.max_last[candidate] < id {
+                break;
+            }
+            if let Some(row) = self.base[candidate].row(id) {
+                return Some(row);
+            }
+        }
+        None
     }
 
     /// Rebuilds the full path of a row by walking its parent links
+    ///
+    /// Returns `None` for missing rows, invalid parent links and parent cycles
     pub fn path(&self, id: RowId) -> Option<String> {
         let mut parts = Vec::new();
+        let mut visited = HashSet::new();
         let mut current = id;
-        // The guard bounds a corrupt index with a parent cycle
-        for _ in 0..256 {
-            if current == 0 {
-                break;
+        while current != 0 {
+            if !visited.insert(current) {
+                return None;
             }
             let row = self.row(current)?;
             parts.push(row.name());
@@ -557,7 +633,12 @@ impl Snapshot {
             return None;
         }
         parts.reverse();
-        Some(parts.join("\\"))
+        let mut path = parts.join("\\");
+        // A drive root is `C:\`, not the drive-relative path `C:`
+        if parts.len() == 1 && is_drive_root(&path) {
+            path.push('\\');
+        }
+        Some(path)
     }
 
     /// Largest row id across every segment
@@ -604,31 +685,59 @@ impl Snapshot {
         dead as f32 / base.max(1) as f32
     }
 
-    /// Merges base and deltas into one compact base
+    /// Merges base and deltas into compact base segments
     pub fn compacted(&self) -> Snapshot {
         if self.deltas.is_empty() {
             return self.clone();
         }
+        const COMPACT_BATCH: usize = 500_000;
         let mut overrides = self.latest_overrides();
+        let mut snapshot = Snapshot::default();
         let mut builder = SegmentBuilder::new();
-        for segment in &self.base {
-            for row in segment.rows() {
-                match overrides.remove(&row.id()) {
-                    None => push_row(&mut builder, row),
-                    Some(None) => {}
-                    Some(Some(latest)) => push_row(&mut builder, latest),
-                }
+        // Base segments can have interleaving key ranges after concurrent roots
+        // scan, so merge them by key instead of concatenating segment by segment
+        let mut merge: BinaryHeap<Reverse<(RowId, usize, usize)>> =
+            BinaryHeap::with_capacity(self.base.len());
+        for (segment_index, segment) in self.base.iter().enumerate() {
+            if let Some(first) = segment.first_key() {
+                merge.push(Reverse((first, segment_index, 0)));
+            }
+        }
+        while let Some(Reverse((key, segment_index, local))) = merge.pop() {
+            let segment = &self.base[segment_index];
+            let row = segment.row_at(local);
+            match overrides.remove(&key) {
+                None => push_row(&mut builder, row),
+                Some(None) => {}
+                Some(Some(latest)) => push_row(&mut builder, latest),
+            }
+            if builder.len() >= COMPACT_BATCH {
+                snapshot.push(Arc::new(std::mem::take(&mut builder).finish()));
+                builder = SegmentBuilder::new();
+            }
+            if local + 1 < segment.len() {
+                merge.push(Reverse((segment.keys[local + 1], segment_index, local + 1)));
             }
         }
         let mut remaining: Vec<RowRef<'_>> = overrides.into_values().flatten().collect();
         remaining.sort_by_key(|row| row.id());
         for row in remaining {
             push_row(&mut builder, row);
+            if builder.len() >= COMPACT_BATCH {
+                snapshot.push(Arc::new(std::mem::take(&mut builder).finish()));
+                builder = SegmentBuilder::new();
+            }
         }
-        let mut snapshot = Snapshot::default();
-        snapshot.push(Arc::new(builder.finish()));
+        if !builder.is_empty() {
+            snapshot.push(Arc::new(builder.finish()));
+        }
         snapshot
     }
+}
+
+fn is_drive_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn push_row(builder: &mut SegmentBuilder, row: RowRef<'_>) {
@@ -642,6 +751,17 @@ fn push_row(builder: &mut SegmentBuilder, row: RowRef<'_>) {
     );
 }
 
+/// Result of building and applying a journal delta against an expected generation
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeltaApply {
+    /// Applied; carries the new generation
+    Applied(u64),
+    /// Nothing changed; the generation is unchanged
+    Unchanged,
+    /// The snapshot was replaced or mutated concurrently; carries the current generation
+    Stale(u64),
+}
+
 /// The published index. Readers load a snapshot without blocking the writer
 #[derive(Debug)]
 pub struct Index {
@@ -650,11 +770,10 @@ pub struct Index {
     generation: AtomicU64,
     epoch: AtomicU64,
     indexing: AtomicBool,
-    notify: (async_channel::Sender<()>, async_channel::Receiver<()>),
-    rescan: (
-        async_channel::Sender<RescanRequest>,
-        async_channel::Receiver<RescanRequest>,
-    ),
+    writer: Mutex<()>,
+    subscribers: Mutex<Vec<async_channel::Sender<()>>>,
+    rescan: Mutex<Option<RescanRequest>>,
+    rescan_wake: (async_channel::Sender<()>, async_channel::Receiver<()>),
 }
 
 /// Why the indexer was asked to rescan
@@ -675,16 +794,17 @@ impl Default for Index {
 impl Index {
     /// Creates an empty index
     pub fn new() -> Self {
-        let (notify, updates) = async_channel::bounded(1);
-        let (rescan, rescans) = async_channel::bounded(1);
+        let (rescan_wake, rescan_wait) = async_channel::bounded(1);
         Self {
             current: ArcSwap::from_pointee(Snapshot::default()),
             ids: RowIds::new(),
             generation: AtomicU64::new(0),
             epoch: AtomicU64::new(1),
             indexing: AtomicBool::new(true),
-            notify: (notify, updates),
-            rescan: (rescan, rescans),
+            writer: Mutex::new(()),
+            subscribers: Mutex::new(Vec::new()),
+            rescan: Mutex::new(None),
+            rescan_wake: (rescan_wake, rescan_wait),
         }
     }
 
@@ -704,18 +824,29 @@ impl Index {
     }
 
     fn send_rescan(&self, request: RescanRequest) {
-        match self.rescan.0.try_send(request) {
-            Ok(()) => {}
-            // A pending request already covers this one
-            Err(async_channel::TrySendError::Full(_)) => {}
-            Err(async_channel::TrySendError::Closed(_)) => {
-                tracing::debug!("indexer is not running");
-            }
+        let mut pending = lock(&self.rescan);
+        let replace = match *pending {
+            None => true,
+            // A manual request must never be dropped because a background one is pending
+            Some(RescanRequest::Background) if request == RescanRequest::Manual => true,
+            _ => false,
+        };
+        if replace {
+            *pending = Some(request);
         }
+        drop(pending);
+        // A full wake channel already has a pending wake-up
+        let _ = self.rescan_wake.0.try_send(());
     }
 
-    fn rescan(&self) -> &async_channel::Receiver<RescanRequest> {
-        &self.rescan.1
+    /// Blocks until a rescan request is pending, coalescing duplicates
+    pub(crate) fn wait_rescan(&self) -> Option<RescanRequest> {
+        loop {
+            self.rescan_wake.1.recv_blocking().ok()?;
+            if let Some(request) = lock(&self.rescan).take() {
+                return Some(request);
+            }
+        }
     }
 
     /// True while the initial scan is still running
@@ -730,19 +861,21 @@ impl Index {
     }
 
     /// Receives one ping whenever the index changes
+    ///
+    /// Every subscriber gets its own channel, so multiple listeners do not
+    /// compete for the same notification
     pub fn subscribe(&self) -> async_channel::Receiver<()> {
-        self.notify.1.clone()
+        let (sender, receiver) = async_channel::bounded(1);
+        lock(&self.subscribers).push(sender);
+        receiver
     }
 
     fn ping(&self) {
-        match self.notify.0.try_send(()) {
-            Ok(()) => {}
-            // A full channel already means there is a pending notification
-            Err(async_channel::TrySendError::Full(())) => {}
-            Err(async_channel::TrySendError::Closed(())) => {
-                tracing::debug!("no index subscribers left");
-            }
-        }
+        let mut subscribers = lock(&self.subscribers);
+        subscribers.retain(|sender| match sender.try_send(()) {
+            Ok(()) | Err(async_channel::TrySendError::Full(())) => true,
+            Err(async_channel::TrySendError::Closed(())) => false,
+        });
     }
 
     /// The shared row id allocator
@@ -755,9 +888,26 @@ impl Index {
         self.current.load_full()
     }
 
+    /// Loads a snapshot and its generation atomically with respect to writers
+    pub(crate) fn snapshot_and_generation(&self) -> (Arc<Snapshot>, u64) {
+        let _guard = lock(&self.writer);
+        (
+            self.current.load_full(),
+            self.generation.load(Ordering::Acquire),
+        )
+    }
+
     /// Increases after every publish, so the UI can tell when to search again
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    fn commit_locked(&self, snapshot: Snapshot) -> u64 {
+        self.current.store(Arc::new(snapshot));
+        let next = self.generation.load(Ordering::Acquire).wrapping_add(1);
+        self.generation.store(next, Ordering::Release);
+        self.ping();
+        next
     }
 
     /// Applies a delta segment on top of the current snapshot
@@ -769,38 +919,70 @@ impl Index {
             tracing::warn!("ignoring a delta with epoch zero");
             return;
         }
-        let delta = Arc::new(delta);
-        self.current.rcu(|current| {
-            let mut next = Snapshot::clone(current);
-            next.push(Arc::clone(&delta));
-            Arc::new(next)
-        });
-        self.generation.fetch_add(1, Ordering::Release);
-        self.ping();
+        let _guard = lock(&self.writer);
+        let mut next = Snapshot::clone(&self.current.load_full());
+        next.push(Arc::new(delta));
+        self.commit_locked(next);
+    }
+
+    /// Builds and applies a delta only when the snapshot still has `expected`
+    ///
+    /// The writer lock is held while `build` runs, so another rebuild cannot
+    /// replace row ids between building and publishing the delta
+    pub(crate) fn apply_delta_for_generation(
+        &self,
+        expected: u64,
+        build: impl FnOnce(&Snapshot, u64) -> Option<Segment>,
+    ) -> DeltaApply {
+        let _guard = lock(&self.writer);
+        let current = self.generation.load(Ordering::Acquire);
+        if current != expected {
+            return DeltaApply::Stale(current);
+        }
+        let snapshot = self.current.load_full();
+        let epoch = self.next_epoch();
+        let Some(delta) = build(&snapshot, epoch) else {
+            return DeltaApply::Unchanged;
+        };
+        if delta.is_empty() {
+            return DeltaApply::Unchanged;
+        }
+        let mut next = Snapshot::clone(&snapshot);
+        next.push(Arc::new(delta));
+        DeltaApply::Applied(self.commit_locked(next))
     }
 
     /// True when the deltas should be merged into the base
     pub fn needs_compaction(&self) -> bool {
-        const MAX_DELTAS: usize = 8;
-        const MAX_DEAD_RATIO: f32 = 0.05;
-
-        let snapshot = self.current.load();
-        snapshot.delta_count() >= MAX_DELTAS || snapshot.dead_ratio() > MAX_DEAD_RATIO
+        needs_compaction_snapshot(&self.current.load())
     }
 
-    /// Merges base and deltas into one base snapshot
+    /// Compacts only when the snapshot still has `expected`
+    pub(crate) fn compact_for_generation(&self, expected: u64) -> Result<Option<u64>, u64> {
+        let _guard = lock(&self.writer);
+        let current = self.generation.load(Ordering::Acquire);
+        if current != expected {
+            return Err(current);
+        }
+        let snapshot = self.current.load_full();
+        if !needs_compaction_snapshot(&snapshot) {
+            return Ok(None);
+        }
+        let next = snapshot.compacted();
+        Ok(Some(self.commit_locked(next)))
+    }
+
+    /// Merges base and deltas into compact base segments
     pub fn compact(&self) {
-        let compacted = self.current.load_full().compacted();
-        self.current.store(Arc::new(compacted));
-        self.generation.fetch_add(1, Ordering::Release);
-        self.ping();
+        let _guard = lock(&self.writer);
+        let next = self.current.load_full().compacted();
+        self.commit_locked(next);
     }
 
     /// Replaces the whole snapshot and bumps the generation
     pub fn replace(&self, snapshot: Snapshot) {
-        self.current.store(Arc::new(snapshot));
-        self.generation.fetch_add(1, Ordering::Release);
-        self.ping();
+        let _guard = lock(&self.writer);
+        self.commit_locked(snapshot);
     }
 
     /// Publishes a new segment and bumps the generation
@@ -808,15 +990,18 @@ impl Index {
         if segment.is_empty() {
             return;
         }
-        let segment = Arc::new(segment);
-        self.current.rcu(|current| {
-            let mut next = Snapshot::clone(current);
-            next.push(Arc::clone(&segment));
-            Arc::new(next)
-        });
-        self.generation.fetch_add(1, Ordering::Release);
-        self.ping();
+        let _guard = lock(&self.writer);
+        let mut next = Snapshot::clone(&self.current.load_full());
+        next.push(Arc::new(segment));
+        self.commit_locked(next);
     }
+}
+
+fn needs_compaction_snapshot(snapshot: &Snapshot) -> bool {
+    const MAX_DELTAS: usize = 8;
+    const MAX_DEAD_RATIO: f32 = 0.05;
+
+    snapshot.delta_count() >= MAX_DELTAS || snapshot.dead_ratio() > MAX_DEAD_RATIO
 }
 
 /// Locks a mutex, recovering the data if another thread panicked while holding it

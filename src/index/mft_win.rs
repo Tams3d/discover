@@ -29,13 +29,37 @@ use crate::usn;
 /// Absolute MFT record of the NTFS volume root
 const ROOT_RECORD: u64 = 5;
 
-/// Packs a drive letter and MFT record number into one source key
+/// Packs a drive letter and full MFT file reference into one source key
 ///
-/// The record number uses the low 48 bits (the rest is the sequence number),
-/// so the volume fits in the top bits.
-pub fn pack_source(letter: char, record: u64) -> u64 {
-    let volume = (letter.to_ascii_uppercase() as u64).saturating_sub(u64::from(b'A'));
-    (volume << 48) | (record & 0x0000_FFFF_FFFF_FFFF)
+/// The sequence number is part of the identity: when NTFS reuses a record
+/// number for a new file, its source key must not alias the old row. The
+/// volume occupies the top 5 bits and the remaining 59 bits are a deterministic
+/// hash of the complete low/high reference.
+pub fn pack_source(letter: char, file: usn::FileReference) -> u64 {
+    let volume = (letter.to_ascii_uppercase() as u64).saturating_sub(u64::from(b'A')) & 0x1f;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in file
+        .low()
+        .to_le_bytes()
+        .into_iter()
+        .chain(file.high().to_le_bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (volume << 59) | (hash & 0x07FF_FFFF_FFFF_FFFF)
+}
+
+/// Source key for a record, folding the volume root's sequence number
+///
+/// The root row is synthesised with sequence zero, so parent references to
+/// the real volume root must use the same key to link top-level entries
+fn source_key(letter: char, file: usn::FileReference) -> u64 {
+    if file.record_number() == ROOT_RECORD {
+        pack_source(letter, usn::FileReference::new(ROOT_RECORD, 0))
+    } else {
+        pack_source(letter, file)
+    }
 }
 
 /// Enumerates a volume's MFT and publishes the resulting segment
@@ -134,14 +158,14 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
 
         let next = usn::next_file_reference(&buffer).unwrap_or(0);
         for record in usn::Records::new(&buffer[..bytes_returned as usize]) {
-            let key = record.file.record_number();
-            if key == ROOT_RECORD || !seen.insert(key) {
+            let key = source_key(letter, record.file);
+            if record.file.record_number() == ROOT_RECORD || !seen.insert(key) {
                 continue;
             }
             let attributes = record.attributes;
             rows.push(RawRow {
-                key: pack_source(letter, key),
-                parent: pack_source(letter, record.parent.record_number()),
+                key,
+                parent: source_key(letter, record.parent),
                 name: record.name_lossy(),
                 is_dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
                 attributes: Attributes {
@@ -151,14 +175,19 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
             });
         }
 
-        if next == data.StartFileReferenceNumber {
+        if next <= data.StartFileReferenceNumber {
+            tracing::debug!(
+                start = data.StartFileReferenceNumber,
+                next,
+                "MFT enumeration did not advance"
+            );
             break;
         }
         data.StartFileReferenceNumber = next;
     }
 
     rows.push(RawRow {
-        key: pack_source(letter, ROOT_RECORD),
+        key: source_key(letter, usn::FileReference::new(ROOT_RECORD, 0)),
         parent: 0,
         name: format!("{letter}:"),
         is_dir: true,
@@ -262,15 +291,24 @@ fn read_journal_handle(
             "failed to read the USN journal: {err}"
         )));
     }
+    let returned = usize::try_from(bytes_returned)
+        .ok()
+        .filter(|&len| len <= buffer.len())
+        .ok_or_else(|| CoreError::Mft("USN read returned an invalid length".to_owned()))?;
+    if returned < 8 {
+        // A successful zero-byte or short read carries no next-USN header
+        return Ok(JournalRead {
+            next_usn: start.next_usn,
+            changes: Vec::new(),
+        });
+    }
 
     // The first 8 bytes are the next USN
-    let next_usn = usn::next_file_reference(&buffer)
-        .map(|value| value as i64)
-        .unwrap_or(start.next_usn);
-    let changes = usn::Records::new(&buffer[..bytes_returned as usize])
+    let next_usn = usn::next_usn(&buffer).unwrap_or(start.next_usn);
+    let changes = usn::Records::new(&buffer[..returned])
         .map(|record| JournalChange {
-            file: pack_source(letter, record.file.record_number()),
-            parent: pack_source(letter, record.parent.record_number()),
+            file: source_key(letter, record.file),
+            parent: source_key(letter, record.parent),
             name: record.name_lossy(),
             reason: record.reason,
             is_dir: record.attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
@@ -311,6 +349,14 @@ fn query_journal_handle(handle: HANDLE) -> Result<JournalState, CoreError> {
         return Err(CoreError::Mft(format!(
             "failed to query the USN journal: {err}"
         )));
+    }
+    if usize::try_from(bytes_returned)
+        .ok()
+        .is_none_or(|len| len < std::mem::size_of::<USN_JOURNAL_DATA_V0>())
+    {
+        return Err(CoreError::Mft(
+            "USN journal query returned a short buffer".to_owned(),
+        ));
     }
     Ok(JournalState {
         journal_id: data.UsnJournalID,

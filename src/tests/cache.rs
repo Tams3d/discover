@@ -185,3 +185,201 @@ fn missing_file_is_not_an_error() {
     let _ = std::fs::remove_file(&path);
     assert!(load_from(&path, 42).expect("load cache").is_none());
 }
+
+struct RawSegment {
+    keys: Vec<u64>,
+    parents: Vec<u64>,
+    flags: Vec<u8>,
+    sources: Vec<u64>,
+    names: Vec<u8>,
+    offsets: Vec<u32>,
+}
+
+impl RawSegment {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.keys.len() as u32).to_le_bytes());
+        for key in &self.keys {
+            out.extend_from_slice(&key.to_le_bytes());
+        }
+        for parent in &self.parents {
+            out.extend_from_slice(&parent.to_le_bytes());
+        }
+        out.extend_from_slice(&self.flags);
+        for source in &self.sources {
+            out.extend_from_slice(&source.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.names.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.names);
+        out.extend_from_slice(&(self.offsets.len() as u32).to_le_bytes());
+        for offset in &self.offsets {
+            out.extend_from_slice(&offset.to_le_bytes());
+        }
+        out
+    }
+}
+
+fn write_payload(path: &Path, payload: &[u8]) {
+    let mut bytes = payload.to_vec();
+    let crc = crc32fast::hash(payload);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    std::fs::write(path, bytes).expect("write raw cache");
+}
+
+fn raw_cache(segments: &[RawSegment], trailing: bool) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(MAGIC);
+    payload.push(VERSION);
+    payload.extend_from_slice(&42u64.to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&(segments.len() as u32).to_le_bytes());
+    for segment in segments {
+        payload.extend_from_slice(&segment.encode());
+    }
+    if trailing {
+        payload.push(0);
+    }
+    payload
+}
+
+fn single_segment(keys: Vec<u64>, parents: Vec<u64>, names: &str, offsets: Vec<u32>) -> RawSegment {
+    let count = keys.len();
+    RawSegment {
+        keys,
+        parents,
+        flags: vec![0; count],
+        sources: vec![0; count],
+        names: names.as_bytes().to_vec(),
+        offsets,
+    }
+}
+
+#[test]
+fn rejects_invalid_utf8_names_with_a_valid_checksum() {
+    let path = temp_path("utf8.bin");
+    let segment = RawSegment {
+        keys: vec![1],
+        parents: vec![0],
+        flags: vec![0],
+        sources: vec![0],
+        names: vec![0xff, 0xfe],
+        offsets: vec![0, 2],
+    };
+    write_payload(&path, &raw_cache(&[segment], false));
+    let err = load_from(&path, 42).expect_err("invalid UTF-8 must fail");
+    assert!(format!("{err}").contains("truncated segment"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_non_increasing_keys() {
+    let path = temp_path("keys.bin");
+    let segment = single_segment(vec![2, 1], vec![0, 0], "ab", vec![0, 1, 2]);
+    write_payload(&path, &raw_cache(&[segment], false));
+    let err = load_from(&path, 42).expect_err("unsorted keys must fail");
+    assert!(format!("{err}").contains("truncated segment"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_bad_name_offsets() {
+    let path = temp_path("offsets.bin");
+    let segment = single_segment(vec![1], vec![0], "ab", vec![0, 3]);
+    write_payload(&path, &raw_cache(&[segment], false));
+    assert!(load_from(&path, 42).is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_duplicate_row_ids_across_segments() {
+    let path = temp_path("duplicate.bin");
+    let first = single_segment(vec![1], vec![0], "a", vec![0, 1]);
+    let second = single_segment(vec![1], vec![0], "b", vec![0, 1]);
+    write_payload(&path, &raw_cache(&[first, second], false));
+    let err = load_from(&path, 42).expect_err("duplicate ids must fail");
+    assert!(format!("{err}").contains("duplicate row id"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_parent_cycles_and_missing_parents() {
+    let path = temp_path("cycle.bin");
+    let cycle = single_segment(vec![1, 2], vec![2, 1], "ab", vec![0, 1, 2]);
+    write_payload(&path, &raw_cache(&[cycle], false));
+    let err = load_from(&path, 42).expect_err("cycle must fail");
+    assert!(format!("{err}").contains("parent cycle"));
+
+    let missing = single_segment(vec![1], vec![99], "a", vec![0, 1]);
+    write_payload(&path, &raw_cache(&[missing], false));
+    let err = load_from(&path, 42).expect_err("missing parent must fail");
+    assert!(format!("{err}").contains("missing parent"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_trailing_data() {
+    let path = temp_path("trailing.bin");
+    let segment = single_segment(vec![1], vec![0], "a", vec![0, 1]);
+    write_payload(&path, &raw_cache(&[segment], true));
+    let err = load_from(&path, 42).expect_err("trailing data must fail");
+    assert!(format!("{err}").contains("trailing data"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn skips_empty_segments_when_writing() {
+    let path = temp_path("empty-segment.bin");
+    let _ = std::fs::remove_file(&path);
+    let mut snapshot = sample_snapshot();
+    snapshot.push(Arc::new(SegmentBuilder::new().finish()));
+    save_to(&path, &snapshot, 42, &[]).expect("save cache");
+    let (loaded, _) = load_from(&path, 42)
+        .expect("load cache")
+        .expect("cache exists");
+    assert_eq!(loaded.len(), 3);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn concurrent_saves_leave_a_loadable_cache() {
+    let path = temp_path("concurrent.bin");
+    let _ = std::fs::remove_file(&path);
+    let snapshot = Arc::new(sample_snapshot());
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let path = path.clone();
+            let snapshot = Arc::clone(&snapshot);
+            std::thread::spawn(move || save_to(&path, &snapshot, 42, &[]))
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("thread").expect("save cache");
+    }
+    let (loaded, _) = load_from(&path, 42)
+        .expect("load cache")
+        .expect("cache exists");
+    assert_eq!(loaded.len(), 3);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn failed_replace_cleans_up_the_temporary_file() {
+    let path = temp_path("rename-fail.bin");
+    let _ = std::fs::remove_file(&path);
+    std::fs::create_dir_all(&path).expect("create blocking directory");
+    let result = save_to(&path, &sample_snapshot(), 42, &[]);
+    assert!(result.is_err());
+    assert!(!path.with_extension("bin.tmp").exists());
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn rejects_oversized_file() {
+    let path = temp_path("oversized.bin");
+    let _ = std::fs::remove_file(&path);
+    let file = std::fs::File::create(&path).expect("create cache");
+    file.set_len(MAX_CACHE_BYTES + 1).expect("extend cache");
+    let err = load_from(&path, 42).expect_err("oversized file must fail");
+    assert!(format!("{err}").contains("too large"));
+    let _ = std::fs::remove_file(&path);
+}

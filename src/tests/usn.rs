@@ -138,6 +138,73 @@ fn parses_multi_record_buffer() {
     assert_eq!(names, ["a.txt", "b.txt", "c.txt"]);
 }
 
+#[test]
+fn next_usn_and_file_reference_read_the_header() {
+    let bytes = buffer(&[]);
+    assert_eq!(next_usn(&bytes), Some(123));
+    assert_eq!(next_file_reference(&bytes), Some(123));
+    assert_eq!(next_usn(&bytes[..7]), None);
+    assert_eq!(next_file_reference(&bytes[..7]), None);
+}
+
+#[test]
+fn record_length_below_the_common_header_stops_iteration() {
+    let mut bytes = buffer(&[]);
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 4]);
+    assert_eq!(Records::new(&bytes).next(), None);
+}
+
+#[test]
+fn absurd_record_length_stops_iteration() {
+    let mut bytes = buffer(&[]);
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 16]);
+    assert_eq!(Records::new(&bytes).next(), None);
+}
+
+#[test]
+fn short_header_record_is_skipped() {
+    let mut short = v2_record(1, 2, "short");
+    short[0..4].copy_from_slice(&40u32.to_le_bytes());
+    short.truncate(40);
+    let bytes = buffer(&[short, v2_record(3, 4, "ok.txt")]);
+    let records = Records::new(&bytes).collect::<Vec<_>>();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].name_lossy(), "ok.txt");
+}
+
+#[test]
+fn short_v3_header_record_is_skipped() {
+    let mut short = v3_record((1, 0), (2, 0), "short");
+    short[0..4].copy_from_slice(&70u32.to_le_bytes());
+    short.truncate(70);
+    let bytes = buffer(&[short, v2_record(3, 4, "ok.txt")]);
+    let records = Records::new(&bytes).collect::<Vec<_>>();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].name_lossy(), "ok.txt");
+}
+
+#[test]
+fn name_overlapping_the_header_is_rejected() {
+    let mut bad = v2_record(1, 2, "bad.txt");
+    bad[58..60].copy_from_slice(&10u16.to_le_bytes());
+    let bytes = buffer(&[bad, v2_record(3, 4, "ok.txt")]);
+    let records = Records::new(&bytes).collect::<Vec<_>>();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].name_lossy(), "ok.txt");
+}
+
+#[test]
+fn name_past_the_record_end_is_rejected() {
+    let mut bad = v2_record(1, 2, "bad.txt");
+    bad[56..58].copy_from_slice(&64u16.to_le_bytes());
+    let bytes = buffer(&[bad, v2_record(3, 4, "ok.txt")]);
+    let records = Records::new(&bytes).collect::<Vec<_>>();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].name_lossy(), "ok.txt");
+}
+
 proptest! {
     #[test]
     fn parser_never_panics_on_random_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..8192)) {

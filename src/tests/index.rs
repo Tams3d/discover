@@ -43,13 +43,34 @@ fn resolves_three_levels_and_the_root() {
         &[],
     );
 
-    assert_eq!(snapshot.path(1).as_deref(), Some("C:"));
+    assert_eq!(snapshot.path(1).as_deref(), Some("C:\\"));
     let file = find(&snapshot, "file.txt");
     assert_eq!(file.parent(), find(&snapshot, "me").id());
     assert_eq!(
         snapshot.path(file.id()).as_deref(),
         Some("C:\\Users\\me\\file.txt")
     );
+}
+
+#[test]
+fn overlapping_segment_ranges_still_resolve() {
+    // Concurrent scan roots can interleave row ids, so segments may overlap
+    let mut first = SegmentBuilder::new();
+    first.push(1, 0, RowFlags::default(), "a1", "a1");
+    first.push(3, 0, RowFlags::default(), "a3", "a3");
+    first.push(5, 0, RowFlags::default(), "a5", "a5");
+    let mut second = SegmentBuilder::new();
+    second.push(2, 0, RowFlags::default(), "b2", "b2");
+    second.push(4, 0, RowFlags::default(), "b4", "b4");
+
+    let mut snapshot = Snapshot::default();
+    snapshot.push(Arc::new(first.finish()));
+    snapshot.push(Arc::new(second.finish()));
+
+    // 3 sits inside both ranges and belongs to the first segment
+    assert_eq!(snapshot.row(3).expect("row 3").name(), "a3");
+    assert_eq!(snapshot.row(4).expect("row 4").name(), "b4");
+    assert!(snapshot.row(6).is_none());
 }
 
 #[test]
@@ -62,10 +83,16 @@ fn missing_parent_becomes_a_root() {
 
 #[test]
 fn parent_cycle_does_not_hang() {
-    let snapshot = snapshot_of(vec![row(1, 2, "a", true), row(2, 1, "b", true)], &[]);
+    // Build the cycle directly; the tree builder breaks cycles while indexing
+    let mut builder = SegmentBuilder::new();
+    builder.push(1, 2, RowFlags::default().with_directory(true), "a", "a");
+    builder.push(2, 1, RowFlags::default().with_directory(true), "b", "b");
+    let mut snapshot = Snapshot::default();
+    snapshot.push(Arc::new(builder.finish()));
     assert_eq!(snapshot.len(), 2);
     let a = find(&snapshot, "a");
-    assert!(snapshot.path(a.id()).is_some());
+    assert!(snapshot.path(a.id()).is_none());
+    assert!(snapshot.path(2).is_none());
 }
 
 #[test]
@@ -275,9 +302,106 @@ fn walker_indexes_a_junctioned_directory_once() {
         .filter(|row| row.name() == "hello.txt")
         .count();
     assert_eq!(occurrences, 1, "junction content must not be indexed twice");
+    let link_row = snapshot
+        .iter()
+        .find(|row| row.name() == "link")
+        .expect("junction keeps a row");
+    assert!(link_row.flags().is_directory());
 
     let _ = std::fs::remove_dir(&link);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rescan_requests_are_coalesced_and_manual_wins() {
+    let index = Index::new();
+    index.request_background_rescan();
+    index.request_background_rescan();
+    assert_eq!(index.wait_rescan(), Some(RescanRequest::Background));
+    // The duplicate background request was coalesced into the one wake-up
+    assert!(index.rescan_wake.1.try_recv().is_err());
+
+    index.request_background_rescan();
+    index.request_rescan();
+    assert_eq!(index.wait_rescan(), Some(RescanRequest::Manual));
+
+    index.request_rescan();
+    index.request_background_rescan();
+    assert_eq!(index.wait_rescan(), Some(RescanRequest::Manual));
+}
+
+#[test]
+fn stale_generation_delta_and_compaction_are_rejected() {
+    let index = Index::new();
+    let mut builder = SegmentBuilder::new();
+    builder.push(1, 0, RowFlags::default(), "a", "a");
+    index.publish(builder.finish());
+    let (_, expected) = index.snapshot_and_generation();
+
+    let mut replacement = SegmentBuilder::new();
+    replacement.push(1, 0, RowFlags::default(), "replacement", "replacement");
+    index.replace({
+        let mut snapshot = Snapshot::default();
+        snapshot.push(Arc::new(replacement.finish()));
+        snapshot
+    });
+    let current = index.generation();
+    assert_ne!(expected, current);
+
+    let mut called = false;
+    let outcome = index.apply_delta_for_generation(expected, |_, _| {
+        called = true;
+        None
+    });
+    assert_eq!(outcome, DeltaApply::Stale(current));
+    assert!(!called, "stale closures must not run");
+    assert_eq!(index.load_full().row(1).expect("row").name(), "replacement");
+
+    for _ in 0..8 {
+        let mut delta = SegmentBuilder::new();
+        delta.push(1, 0, RowFlags::default(), "replacement", "replacement");
+        index.apply_delta(delta.finish_delta(index.next_epoch()));
+    }
+    assert_eq!(
+        index.compact_for_generation(expected),
+        Err(index.generation())
+    );
+}
+
+#[test]
+fn compacted_merges_overlapping_base_segments() {
+    let mut first = SegmentBuilder::new();
+    first.push(1, 0, RowFlags::default(), "a", "a");
+    first.push(3, 0, RowFlags::default(), "old", "old");
+    let mut second = SegmentBuilder::new();
+    second.push(2, 0, RowFlags::default(), "b", "b");
+    second.push(4, 0, RowFlags::default(), "d", "d");
+
+    let mut snapshot = Snapshot::default();
+    snapshot.push(Arc::new(first.finish()));
+    snapshot.push(Arc::new(second.finish()));
+
+    let mut delta = SegmentBuilder::new();
+    delta.push(3, 0, RowFlags::default(), "renamed", "renamed");
+    delta.push_tombstone(2);
+    snapshot.push(Arc::new(delta.finish_delta(1)));
+
+    let compacted = snapshot.compacted();
+    assert!(!compacted.has_deltas());
+    assert_eq!(compacted.len(), 3);
+    let keys: Vec<_> = compacted.iter().map(|row| row.id()).collect();
+    assert_eq!(keys, vec![1, 3, 4]);
+    assert_eq!(compacted.row(3).expect("row").name(), "renamed");
+    assert!(compacted.row(2).is_none());
+}
+
+#[test]
+fn cycle_snapshot_path_rejects_missing_parents() {
+    let mut builder = SegmentBuilder::new();
+    builder.push(1, 99, RowFlags::default(), "orphan.txt", "orphan.txt");
+    let mut snapshot = Snapshot::default();
+    snapshot.push(Arc::new(builder.finish()));
+    assert!(snapshot.path(1).is_none());
 }
 
 #[test]

@@ -6,19 +6,31 @@
 //! journal position, and a CRC32 trailer covers the whole file, so a corrupt
 //! or stale file is rejected instead of producing a broken index
 
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::error::CoreError;
-use crate::index::{RowFlags, RowId, Segment, Snapshot};
+use crate::index::{RowFlags, RowId, Segment, Snapshot, lock};
 
 /// Format marker; the version byte that follows is the only version
 const MAGIC: &[u8; 8] = b"DSCVCH\0\0";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 
-/// Hard caps applied to the untrusted cache file
-const MAX_SEGMENTS: usize = 100_000;
-const MAX_ROWS_PER_SEGMENT: usize = 50_000_000;
+/// Hard caps applied to the untrusted cache file and its parsed structures
+const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_SEGMENTS: usize = 10_000;
+const MAX_ROWS_PER_SEGMENT: usize = 25_000_000;
+const MAX_TOTAL_ROWS: usize = 50_000_000;
 const MAX_JOURNALS: usize = 64;
+
+/// Serialises file replacement and removal inside this process
+fn io_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    lock(LOCK.get_or_init(|| Mutex::new(())))
+}
 
 /// Where the USN journal of a volume stood when the cache was written
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -70,6 +82,7 @@ pub fn clear() -> Result<(), CoreError> {
     let Some(path) = cache_path() else {
         return Ok(());
     };
+    let _guard = io_lock();
     let temporary = path.with_extension("bin.tmp");
     for target in [path, temporary] {
         match std::fs::remove_file(&target) {
@@ -85,11 +98,21 @@ fn load_from(
     path: &Path,
     rules_hash: u64,
 ) -> Result<Option<(Snapshot, Vec<VolumeJournal>)>, CoreError> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match File::open(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
+    let metadata = file.metadata()?;
+    if metadata.len() > MAX_CACHE_BYTES {
+        return Err(CoreError::InvalidCache("file too large"));
+    }
+    let capacity = usize::try_from(metadata.len()).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CACHE_BYTES {
+        return Err(CoreError::InvalidCache("file too large"));
+    }
     if bytes.len() < MAGIC.len() + 13 {
         return Err(CoreError::InvalidCache("file too short"));
     }
@@ -155,8 +178,14 @@ fn load_from(
     }
 
     let mut parts = Vec::with_capacity(segment_count.min(payload.len() / 16));
+    let mut total_rows = 0usize;
     for _ in 0..segment_count {
-        parts.push(read_segment(&mut reader).ok_or(CoreError::InvalidCache("truncated segment"))?);
+        let part = read_segment(&mut reader).ok_or(CoreError::InvalidCache("truncated segment"))?;
+        total_rows = total_rows.saturating_add(part.keys.len());
+        if total_rows > MAX_TOTAL_ROWS {
+            return Err(CoreError::InvalidCache("too many rows"));
+        }
+        parts.push(part);
     }
 
     if reader.offset != payload.len() {
@@ -172,10 +201,61 @@ fn load_from(
             part.sources,
             part.names,
             part.name_offsets,
-        );
+        )
+        .map_err(CoreError::InvalidCache)?;
         snapshot.push(std::sync::Arc::new(segment));
     }
+    validate_snapshot(&snapshot)?;
     Ok(Some((snapshot, journals)))
+}
+
+fn validate_snapshot(snapshot: &Snapshot) -> Result<(), CoreError> {
+    // One map tracks duplicate ids and walk state: 0 = unvisited, 1 = on the
+    // current parent chain, 2 = validated
+    let mut states: HashMap<RowId, u8> = HashMap::new();
+    let mut rows = 0usize;
+    for segment in snapshot.segments() {
+        rows = rows
+            .checked_add(segment.len())
+            .ok_or(CoreError::InvalidCache("too many rows"))?;
+        for row in segment.rows() {
+            if states.insert(row.id(), 0).is_some() {
+                return Err(CoreError::InvalidCache("duplicate row id"));
+            }
+        }
+    }
+    if rows > MAX_TOTAL_ROWS {
+        return Err(CoreError::InvalidCache("too many rows"));
+    }
+    for segment in snapshot.segments() {
+        for row in segment.rows() {
+            if states.get(&row.id()).copied() == Some(2) {
+                continue;
+            }
+            let mut chain = Vec::new();
+            let mut current = row.id();
+            while current != 0 {
+                match states.get(&current).copied() {
+                    Some(0) => {
+                        states.insert(current, 1);
+                        chain.push(current);
+                        let Some(node) = snapshot.row(current) else {
+                            return Err(CoreError::InvalidCache("missing parent row"));
+                        };
+                        current = node.parent();
+                    }
+                    Some(1) => return Err(CoreError::InvalidCache("parent cycle")),
+                    Some(2) => break,
+                    Some(_) => return Err(CoreError::InvalidCache("invalid parent graph")),
+                    None => return Err(CoreError::InvalidCache("missing parent row")),
+                }
+            }
+            for key in chain {
+                states.insert(key, 2);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn save_to(
@@ -188,57 +268,137 @@ fn save_to(
         return Ok(());
     };
     std::fs::create_dir_all(parent)?;
-
-    let mut out = Vec::new();
-    out.extend_from_slice(MAGIC);
-    out.push(VERSION);
-    out.extend_from_slice(&rules_hash.to_le_bytes());
-    let journals = &journals[..journals.len().min(MAX_JOURNALS)];
-    out.extend_from_slice(&(journals.len() as u32).to_le_bytes());
-    for journal in journals {
-        out.extend_from_slice(&(journal.letter as u16).to_le_bytes());
-        out.extend_from_slice(&journal.state.journal_id.to_le_bytes());
-        out.extend_from_slice(&journal.state.next_usn.to_le_bytes());
+    if journals.len() > MAX_JOURNALS {
+        return Err(CoreError::InvalidCache("too many journal entries"));
     }
-    out.extend_from_slice(&(snapshot.segments().len().min(u32::MAX as usize) as u32).to_le_bytes());
-    for segment in snapshot.segments() {
-        write_segment(&mut out, segment);
+    if snapshot.segments().len() > MAX_SEGMENTS || snapshot.segments().len() > u32::MAX as usize {
+        return Err(CoreError::InvalidCache("too many segments"));
     }
-    let crc = crc32fast::hash(&out);
-    out.extend_from_slice(&crc.to_le_bytes());
-
+    let _guard = io_lock();
     let tmp = path.with_extension("bin.tmp");
-    std::fs::write(&tmp, out)?;
-    std::fs::rename(&tmp, path)?;
+    let result = write_cache_file(&tmp, snapshot, rules_hash, journals);
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
-fn write_segment(out: &mut Vec<u8>, segment: &Segment) {
-    let count = segment.len().min(u32::MAX as usize);
-    out.extend_from_slice(&(count as u32).to_le_bytes());
-    for key in &segment.keys()[..count] {
-        out.extend_from_slice(&key.to_le_bytes());
+fn write_cache_file(
+    path: &Path,
+    snapshot: &Snapshot,
+    rules_hash: u64,
+    journals: &[VolumeJournal],
+) -> Result<(), CoreError> {
+    let file = File::create(path)?;
+    let mut out = CrcWriter::new(BufWriter::new(file));
+    out.write_all(MAGIC)?;
+    out.write_all(&[VERSION])?;
+    out.write_all(&rules_hash.to_le_bytes())?;
+    let journal_count = u32::try_from(journals.len())
+        .map_err(|_| CoreError::InvalidCache("too many journal entries"))?;
+    out.write_all(&journal_count.to_le_bytes())?;
+    for journal in journals {
+        out.write_all(&(journal.letter as u16).to_le_bytes())?;
+        out.write_all(&journal.state.journal_id.to_le_bytes())?;
+        out.write_all(&journal.state.next_usn.to_le_bytes())?;
     }
-    for parent in &segment.parents()[..count] {
-        out.extend_from_slice(&parent.to_le_bytes());
+    let segment_count = snapshot
+        .segments()
+        .iter()
+        .filter(|segment| !segment.is_empty())
+        .count();
+    let segment_count =
+        u32::try_from(segment_count).map_err(|_| CoreError::InvalidCache("too many segments"))?;
+    out.write_all(&segment_count.to_le_bytes())?;
+    let mut total_rows = 0usize;
+    for segment in snapshot.segments() {
+        if segment.is_empty() {
+            continue;
+        }
+        total_rows = total_rows
+            .checked_add(segment.len())
+            .ok_or(CoreError::InvalidCache("too many rows"))?;
+        if total_rows > MAX_TOTAL_ROWS {
+            return Err(CoreError::InvalidCache("too many rows"));
+        }
+        write_segment(&mut out, segment)?;
     }
-    for flags in &segment.flags()[..count] {
-        out.push(flags.bits());
+    let (mut writer, crc) = out.finish();
+    writer.write_all(&crc.to_le_bytes())?;
+    writer.flush()?;
+    Ok(())
+}
+
+struct CrcWriter<W: Write> {
+    inner: W,
+    hasher: crc32fast::Hasher,
+}
+
+impl<W: Write> CrcWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: crc32fast::Hasher::new(),
+        }
     }
-    for source in &segment.sources()[..count] {
-        out.extend_from_slice(&source.to_le_bytes());
+
+    fn finish(self) -> (W, u32) {
+        (self.inner, self.hasher.finalize())
     }
-    out.extend_from_slice(&(segment.names().len() as u32).to_le_bytes());
-    out.extend_from_slice(segment.names());
-    out.extend_from_slice(&(segment.name_offsets().len() as u32).to_le_bytes());
+}
+
+impl<W: Write> Write for CrcWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_segment<W: Write>(out: &mut CrcWriter<W>, segment: &Segment) -> Result<(), CoreError> {
+    if segment.len() > MAX_ROWS_PER_SEGMENT || segment.len() > u32::MAX as usize {
+        return Err(CoreError::InvalidCache("too many rows in a segment"));
+    }
+    let count = u32::try_from(segment.len())
+        .map_err(|_| CoreError::InvalidCache("too many rows in a segment"))?;
+    out.write_all(&count.to_le_bytes())?;
+    for key in segment.keys() {
+        out.write_all(&key.to_le_bytes())?;
+    }
+    for parent in segment.parents() {
+        out.write_all(&parent.to_le_bytes())?;
+    }
+    for flags in segment.flags() {
+        out.write_all(&[flags.bits()])?;
+    }
+    for source in segment.sources() {
+        out.write_all(&source.to_le_bytes())?;
+    }
+    let names_len = u32::try_from(segment.names().len())
+        .map_err(|_| CoreError::InvalidCache("name arena exceeds 4 GiB"))?;
+    out.write_all(&names_len.to_le_bytes())?;
+    out.write_all(segment.names())?;
+    let offsets_len = u32::try_from(segment.name_offsets().len())
+        .map_err(|_| CoreError::InvalidCache("too many name offsets"))?;
+    out.write_all(&offsets_len.to_le_bytes())?;
     for offset in segment.name_offsets() {
-        out.extend_from_slice(&offset.to_le_bytes());
+        out.write_all(&offset.to_le_bytes())?;
     }
+    Ok(())
 }
 
 fn read_segment(reader: &mut Reader<'_>) -> Option<SegmentParts> {
     let count = reader.u32()? as usize;
-    if count > MAX_ROWS_PER_SEGMENT {
+    if count == 0 || count > MAX_ROWS_PER_SEGMENT {
         return None;
     }
     let keys = read_u64_vec(reader, count)?;
@@ -248,19 +408,34 @@ fn read_segment(reader: &mut Reader<'_>) -> Option<SegmentParts> {
     }
     let parents = read_u64_vec(reader, count)?;
     let flags = read_u8_vec(reader, count)?;
+    if flags.iter().any(|bits| bits & !0b11 != 0) {
+        return None;
+    }
     let sources = read_u64_vec(reader, count)?;
 
     let names_len = reader.u32()? as usize;
     let names = reader.bytes(names_len)?.to_vec();
+    // Cached names must be valid UTF-8; accepting invalid bytes would turn
+    // them into silently empty names at lookup time
+    let names_text = std::str::from_utf8(&names).ok()?;
 
     let offsets_len = reader.u32()? as usize;
     if offsets_len != count + 1 {
         return None;
     }
     let name_offsets = read_u32_vec(reader, offsets_len)?;
+    let names_len = u32::try_from(names.len()).ok()?;
     if name_offsets.first().copied() != Some(0)
-        || name_offsets.last().copied() != Some(names.len() as u32)
+        || name_offsets.last().copied() != Some(names_len)
         || name_offsets.windows(2).any(|pair| pair[0] > pair[1])
+        || name_offsets.windows(2).any(|pair| pair[0] == pair[1])
+    {
+        return None;
+    }
+    // Every offset must lie on a UTF-8 character boundary
+    if name_offsets
+        .iter()
+        .any(|&offset| !names_text.is_char_boundary(offset as usize))
     {
         return None;
     }
