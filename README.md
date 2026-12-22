@@ -11,24 +11,27 @@ under `%LOCALAPPDATA%\discover`.
 ## Shortcuts
 
 - `Ctrl + Space` - show or hide the launcher
-- `Up` / `Down` - move the selection
-- `Enter` - open the selected item and hide the launcher
+- `Up` / `Down` - move the selection (wraps around)
+- `Enter` - open the selected item, clear the query and hide
 - `Ctrl + Enter` - reveal the selected item in Explorer
 - `Ctrl + Shift + C` - copy the selected path
-- `Escape` - clear the query and hide the launcher
+- `Escape` - hide the launcher (the query is kept for next time)
 - Mouse hover selects a row, click opens it, and the wheel scrolls a long list
 
 ## Internals
 
 - `main.rs` installs the allocator and logging, then calls `app::run`
-- `app::run` registers autostart, starts the hotkey thread and opens a hidden launcher window
-- The hotkey thread owns `GlobalHotKeyManager`, forwards presses to an async channel and parks in a blocking `GetMessageW` loop
-- `ui/launcher.rs` owns the `Index` and the search task; it watches the index generation and re-runs searches after a debounce
-- `index/` builds the snapshot: `roots.rs` finds volumes and priority directories, `walk.rs` walks directories, `mft_win.rs` reads the NTFS MFT, `build.rs` applies exclusions and assigns row ids
+- `app/` is the runtime: `mod.rs` wires the window, tray, single instance, hotkey signals and config watcher; `hotkey.rs` owns the global hotkey thread with a blocking message loop
+- `ui/launcher/` is the view: `mod.rs` holds the window state, `query.rs` merges provider results, `actions.rs` opens, reveals and copies items
+- `index/` builds the snapshot: `roots.rs` finds volumes and priority directories, `walk.rs` walks directories, `mft_win.rs` reads the NTFS MFT and USN journal, `build.rs` applies exclusions and assigns row ids, `delta.rs` turns journal changes into index deltas, `indexer.rs` orchestrates scans and rescans
 - `index::Index` swaps immutable snapshots with `ArcSwap`, so the UI never locks the indexer
+- `ranking.rs` classifies matches into tiers and turns a tier plus item signals into one score
 - `search.rs` scans the snapshot in parallel chunks on its own rayon pool and keeps a bounded top-k
 - `cache.rs` persists the compacted snapshot with a rules hash and CRC; `rules.rs` decides what is excluded
-- `providers/` holds the app and frecency sources that are merged with file results
+- `providers/` holds the app and frecency sources; `providers/apps/packaged.rs` enumerates Store apps through COM
+- `identity.rs` is the single place for the app name, paths and file names
+- `watcher.rs` coalesces file system events, `tray.rs` owns the tray icon, `single_instance.rs` and `autostart.rs` handle the OS integration
+- `config.rs` reads and watches `%APPDATA%\discover\config.json`
 
 ## Developer Notes:
 
@@ -43,8 +46,12 @@ under `%LOCALAPPDATA%\discover`.
 - The index cache is pathless and columnar, guarded by a CRC and by the exclusion rules hash; changing the rules discards it and triggers a rescan
 - Startup publishes the cache first, then rescans in the background and swaps in the fresh index when it finishes
 - Search runs in parallel chunks on a dedicated thread pool with a small top-k per chunk; multi-word queries match tokens in any order
+- Results are ranked by match tier first (exact name, exact stem, prefix, word, word prefix, suffix, substring, then scattered multi-token matches), then by item signals; app results sort above files and folders
+- Five results are visible at a time; a longer list scrolls and the selection stays in view
+- Packaged (Store/UWP) apps are launched by AUMID, and a packaged app is skipped when a Start Menu shortcut already represents it (same name or same executable)
 - USN records are parsed by a pure parser (`usn.rs`) covered by fixtures and property tests
 - scans in parallel with about 2 to 8 workers for multiple drives
 - Network drives are skipped by default - only local fixed, removable and RAM disks are indexed
 - dynamic window sizing for the search bar and file lists
 - The app starts hidden, registers itself for Windows startup in release builds, and closing the window only hides it
+- The tray offers show, config file, data folder, logs, rebuild index, development tools (debug builds) and quit; a second launch just shows the running instance

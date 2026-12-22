@@ -193,9 +193,13 @@ fn open_launcher_window(
         },
         cx,
         |window, cx| {
-            // Keep the launcher out of the taskbar and Alt+Tab
+            // Keep the launcher out of the taskbar and Alt+Tab, and give it
+            // Windows 11's rounded top-level corners
             #[cfg(target_os = "windows")]
-            make_tool_window(window);
+            {
+                make_tool_window(window);
+                round_window_corners(window);
+            }
 
             let preference = config.load().ui.theme;
             crate::theme::apply(window, cx, preference);
@@ -255,8 +259,10 @@ fn spawn_toggle_listener(
                     Some(path) => crate::ui::launcher::open_path(&path.to_string_lossy()),
                     None => tracing::error!("no configuration path available"),
                 },
-                LauncherSignal::OpenData => open_folder(&data_directory()),
-                LauncherSignal::ViewLogs => open_folder(&crate::logging::log_directory()),
+                LauncherSignal::OpenData => crate::ui::launcher::open_folder(&data_directory()),
+                LauncherSignal::ViewLogs => {
+                    crate::ui::launcher::open_folder(&crate::logging::log_directory())
+                }
                 LauncherSignal::RebuildIndex => {
                     cx.update(|cx| {
                         launcher.update(cx, |launcher, cx| launcher.request_rescan(cx));
@@ -324,20 +330,6 @@ fn data_directory() -> std::path::PathBuf {
     crate::identity::local_data_dir().unwrap_or_else(std::env::temp_dir)
 }
 
-fn open_folder(directory: &std::path::Path) {
-    let command = if cfg!(target_os = "windows") {
-        std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-            .join("explorer.exe")
-    } else {
-        std::path::PathBuf::from("xdg-open")
-    };
-    if let Err(err) = std::process::Command::new(command).arg(directory).spawn() {
-        tracing::error!(%err, path = %directory.display(), "failed to open the folder");
-    }
-}
-
 fn set_launcher_visible(
     cx: &mut App,
     window_handle: AnyWindowHandle,
@@ -373,14 +365,12 @@ pub(crate) fn hide_window(window: &Window) {
     set_window_visibility(window, false);
 }
 
+/// Raw window handle of a GPUI window
 #[cfg(target_os = "windows")]
-fn make_tool_window(window: &Window) {
+fn window_hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_TOOLWINDOW,
-    };
 
-    let hwnd = match HasWindowHandle::window_handle(window) {
+    match HasWindowHandle::window_handle(window) {
         Ok(handle) => match handle.as_raw() {
             RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as _),
             _ => None,
@@ -389,8 +379,16 @@ fn make_tool_window(window: &Window) {
             tracing::error!(?err, "failed to get the window handle");
             None
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn make_tool_window(window: &Window) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_TOOLWINDOW,
     };
-    let Some(hwnd) = hwnd else {
+
+    let Some(hwnd) = window_hwnd(window) else {
         tracing::error!(err = %AppError::WindowHandle, "cannot set the tool window style");
         return;
     };
@@ -402,23 +400,37 @@ fn make_tool_window(window: &Window) {
     }
 }
 
+/// Gives the borderless launcher Windows 11's 8px top-level rounding
 #[cfg(target_os = "windows")]
-fn set_window_visibility(window: &Window, visible: bool) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};
-
-    let hwnd = match HasWindowHandle::window_handle(window) {
-        Ok(handle) => match handle.as_raw() {
-            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as _),
-            _ => None,
-        },
-        Err(err) => {
-            tracing::error!(?err, "failed to get the window handle");
-            None
-        }
+fn round_window_corners(window: &Window) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
     };
 
-    let Some(hwnd) = hwnd else {
+    let Some(hwnd) = window_hwnd(window) else {
+        tracing::error!(err = %AppError::WindowHandle, "cannot round the window");
+        return;
+    };
+    let preference: i32 = DWMWCP_ROUND;
+    // SAFETY: hwnd is the live GPUI window and the buffer is a valid i32
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &preference as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    if result != 0 {
+        tracing::debug!(result, "DWM rounded corners unavailable");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_window_visibility(window: &Window, visible: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};
+
+    let Some(hwnd) = window_hwnd(window) else {
         tracing::error!(err = %AppError::WindowHandle, "cannot change window visibility");
         return;
     };

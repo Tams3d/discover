@@ -67,7 +67,7 @@ pub fn init() -> LogGuard {
 pub fn log_directory() -> PathBuf {
     crate::identity::local_data_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("logs")
+        .join(crate::identity::LOG_DIR)
 }
 
 fn install_panic_hook() {

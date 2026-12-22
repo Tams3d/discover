@@ -15,8 +15,12 @@ pub const INSTANCE_MUTEX: &str = "Local\\Discover.Launcher";
 /// Event a second launch sets to show the running launcher
 pub const SHOW_EVENT: &str = "Local\\Discover.Show";
 
+/// Subdirectory that holds the log files
+pub const LOG_DIR: &str = "logs";
 /// Prefix of the daily log files
 pub const LOG_PREFIX: &str = "discover.log";
+/// User configuration file
+pub const CONFIG_FILE: &str = "config.json";
 /// Crash log written synchronously by the panic hook
 pub const PANIC_LOG: &str = "panic.log";
 /// Cached index file (the format version lives in its header)

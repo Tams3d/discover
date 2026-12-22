@@ -36,6 +36,7 @@ windows = { version = "0.62", features = [
 ] }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -55,6 +56,14 @@ proptest = "1"
 
 [[bench]]
 name = "search"
+harness = false
+
+[[bench]]
+name = "usn"
+harness = false
+
+[[bench]]
+name = "index"
 harness = false
 
 [lints.clippy]

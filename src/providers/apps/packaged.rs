@@ -1,6 +1,6 @@
 //! Packaged (Store/UWP) app discovery through the shell Apps folder
 
-use super::AppEntry;
+use super::{APPS_FOLDER, AppEntry};
 
 /// Adds Store/UWP apps from the shell Apps folder, launched by AUMID
 #[cfg(windows)]
@@ -108,7 +108,7 @@ fn enumerate_packaged_apps(
         apps.push(AppEntry {
             name_lower: name_text.to_lowercase(),
             name: name_text,
-            launch: format!("shell:AppsFolder\\{aumid_text}"),
+            launch: format!("{APPS_FOLDER}{aumid_text}"),
             target: None,
             subtitle: "Windows app".to_owned(),
         });

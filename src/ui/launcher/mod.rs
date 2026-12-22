@@ -1,7 +1,7 @@
 mod actions;
 mod query;
 
-pub(crate) use actions::open_path;
+pub(crate) use actions::{open_folder, open_path};
 use actions::{open_item, reveal_in_folder};
 use query::compute_results;
 
@@ -232,7 +232,7 @@ impl Launcher {
             .actions
             .iter()
             .find(|action| matches!(action, Action::Open(_)))
-            && !path.starts_with("shell:")
+            && !path.starts_with(crate::providers::apps::SHELL_PREFIX)
             && !std::path::Path::new(path).exists()
         {
             self.status = Some(format!("Not found: {path}"));
@@ -316,9 +316,13 @@ impl Launcher {
         let apps = Arc::clone(&self.apps);
         let frecency = Arc::clone(&self.frecency);
         let window_handle = self.window_handle;
-        let search = self.config.load().search.clone();
-        let debounce = std::time::Duration::from_millis(search.debounce_ms);
-        let limit = search.max_results;
+        let (debounce, limit) = {
+            let config = self.config.load();
+            (
+                std::time::Duration::from_millis(config.search.debounce_ms),
+                config.search.max_results,
+            )
+        };
 
         self.search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(debounce).await;

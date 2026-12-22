@@ -70,7 +70,8 @@ pub fn clear() -> Result<(), CoreError> {
     let Some(path) = cache_path() else {
         return Ok(());
     };
-    for target in [path.clone(), path.with_extension("bin.tmp")] {
+    let temporary = path.with_extension("bin.tmp");
+    for target in [path, temporary] {
         match std::fs::remove_file(&target) {
             Ok(()) => tracing::info!(path = %target.display(), "removed a cached index file"),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}

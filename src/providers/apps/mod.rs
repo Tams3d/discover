@@ -5,6 +5,13 @@ mod packaged;
 use super::{Action, CancelToken, Item, ItemId, Provider, Query};
 use crate::ranking::{self, Features, Kind};
 
+/// Prefix of shell namespace targets such as packaged apps
+pub const SHELL_PREFIX: &str = "shell:";
+/// The shell folder that lists packaged apps
+pub const APPS_FOLDER: &str = "shell:AppsFolder\\";
+/// Start Menu program folders, per-user and machine-wide
+const START_MENU: &str = "Microsoft\\Windows\\Start Menu\\Programs";
+
 #[derive(Clone, Debug)]
 struct AppEntry {
     name: String,
@@ -42,7 +49,7 @@ fn item(app: &AppEntry, score: f32) -> Item {
         Action::Open(app.launch.clone()),
         Action::CopyText(app.launch.clone()),
     ];
-    if !app.launch.starts_with("shell:") {
+    if !app.launch.starts_with(SHELL_PREFIX) {
         actions.insert(1, Action::RevealInFolder(PathBuf::from(&app.launch)));
     }
     Item {
@@ -120,10 +127,10 @@ fn is_subsequence(name: &str, needle: &str) -> bool {
 fn scan_apps() -> (Vec<AppEntry>, std::collections::HashSet<String>) {
     let mut roots = Vec::new();
     if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
-        roots.push(appdata.join("Microsoft\\Windows\\Start Menu\\Programs"));
+        roots.push(appdata.join(START_MENU));
     }
     if let Some(program_data) = std::env::var_os("ProgramData").map(PathBuf::from) {
-        roots.push(program_data.join("Microsoft\\Windows\\Start Menu\\Programs"));
+        roots.push(program_data.join(START_MENU));
     }
     if let Some(user) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
         roots.push(user.join("Desktop"));
@@ -181,6 +188,8 @@ fn scan_apps() -> (Vec<AppEntry>, std::collections::HashSet<String>) {
             }
             shortcut_names.insert(name.to_lowercase());
             let path = path.to_string_lossy().into_owned();
+            // The shortcut itself is also a file hit; the app entry represents it
+            targets.insert(path.to_ascii_lowercase());
             apps.push(AppEntry {
                 name_lower: name.to_lowercase(),
                 name,
@@ -194,12 +203,18 @@ fn scan_apps() -> (Vec<AppEntry>, std::collections::HashSet<String>) {
     #[cfg(windows)]
     packaged::scan_packaged_apps(&mut apps, &shortcut_exes, &shortcut_names);
 
+    // One entry per name; a real file entry wins over a shell target
     apps.sort_by(|a, b| {
         a.name_lower
             .cmp(&b.name_lower)
+            .then_with(|| {
+                b.launch
+                    .starts_with("shell:")
+                    .cmp(&a.launch.starts_with("shell:"))
+            })
             .then_with(|| a.launch.cmp(&b.launch))
     });
-    apps.dedup_by(|a, b| a.name_lower == b.name_lower && a.launch == b.launch);
+    apps.dedup_by(|a, b| a.name_lower == b.name_lower);
     // The same executable is often listed under several names (user and
     // machine Start Menu, the Startup folder); keep the first
     let mut seen_targets = std::collections::HashSet::new();

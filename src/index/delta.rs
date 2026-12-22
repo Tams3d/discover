@@ -71,6 +71,7 @@ impl SourceMap {
     }
 }
 
+#[derive(Default)]
 struct Pending {
     parent: u64,
     name: String,
@@ -81,17 +82,12 @@ struct Pending {
 fn coalesce(changes: Vec<JournalChange>) -> HashMap<u64, Pending> {
     let mut pending: HashMap<u64, Pending> = HashMap::new();
     for change in changes {
-        let entry = pending.entry(change.file).or_insert_with(|| Pending {
-            parent: change.parent,
-            name: change.name.clone(),
-            is_dir: change.is_dir,
-            deleted: false,
-        });
+        let entry = pending.entry(change.file).or_default();
+        entry.parent = change.parent;
+        entry.is_dir |= change.is_dir;
         if !change.name.is_empty() {
             entry.name = change.name;
         }
-        entry.parent = change.parent;
-        entry.is_dir |= change.is_dir;
         // Later records win: a file can be created, renamed and deleted again
         if change.reason & REASON_FILE_DELETE != 0 {
             entry.deleted = true;

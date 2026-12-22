@@ -364,7 +364,7 @@ pub fn rules_hash(config: &RulesConfig) -> u64 {
         &config.exclude_paths,
         &config.exclude_globs,
     ] {
-        let mut sorted = list.clone();
+        let mut sorted: Vec<&String> = list.iter().collect();
         sorted.sort();
         for value in sorted {
             hash = fnv1a(value.as_bytes(), hash);

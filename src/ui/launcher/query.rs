@@ -23,10 +23,6 @@ impl Provider for FileProvider {
         "files"
     }
 
-    fn triggers(&self) -> &'static [&'static str] {
-        &["f", "/"]
-    }
-
     fn query(&self, q: &Query, _cancel: &CancelToken) -> Vec<Item> {
         search::search_snapshot(
             &self.snapshot,
@@ -66,21 +62,11 @@ pub(super) fn compute_results(
         expected: generation,
     };
     let providers: [&dyn Provider; 2] = [apps.as_ref(), &files];
-    let parsed = Query::parse(query, |token| {
-        providers.iter().any(|provider| {
-            provider
-                .triggers()
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(token))
-        })
-    });
+    let parsed = Query::parse(query);
 
     let cancel = CancelToken::default();
     let mut items = Vec::new();
     for provider in providers {
-        if !provider.accepts(&parsed) {
-            continue;
-        }
         items.extend(provider.query(&parsed, &cancel));
     }
 

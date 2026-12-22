@@ -244,7 +244,7 @@ pub(crate) fn save_to(path: &Path, config: &Config) -> std::io::Result<()> {
 
 /// Path of the user configuration file
 pub fn config_path() -> Option<PathBuf> {
-    crate::identity::roaming_config_dir().map(|dir| dir.join("config.json"))
+    crate::identity::roaming_config_dir().map(|dir| dir.join(crate::identity::CONFIG_FILE))
 }
 
 #[cfg(test)]

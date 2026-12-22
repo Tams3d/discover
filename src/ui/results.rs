@@ -39,7 +39,11 @@ pub fn render_results<V: 'static>(
                 .flex_none()
                 .flex()
                 .items_center()
-                .px(px(20.))
+                // Windows 11: in-page elements use a 4px radius, inset from
+                // the window edge
+                .mx(px(8.))
+                .px(px(12.))
+                .rounded_sm()
                 .when(is_selected, |row| row.bg(selection))
                 .on_mouse_move(cx.listener(move |view, _: &MouseMoveEvent, _, cx| {
                     hover(view, index);

@@ -92,6 +92,18 @@ fn shell_open(path: &str) {
     tracing::error!(%err, path, "failed to open path");
 }
 
+/// Opens a folder in the file manager
+pub(crate) fn open_folder(directory: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    let command = explorer_path();
+    #[cfg(not(target_os = "windows"))]
+    let command = std::path::PathBuf::from("xdg-open");
+
+    if let Err(err) = std::process::Command::new(command).arg(directory).spawn() {
+        tracing::error!(%err, path = %directory.display(), "failed to open the folder");
+    }
+}
+
 /// Absolute Explorer path, never resolved through PATH
 #[cfg(target_os = "windows")]
 fn explorer_path() -> std::path::PathBuf {
