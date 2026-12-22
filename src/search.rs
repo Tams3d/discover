@@ -82,9 +82,10 @@ pub fn search_snapshot(
             limit,
         );
     } else {
+        let work = work_items(snapshot);
         match pool() {
-            Some(pool) => {
-                let work = work_items(snapshot);
+            // Dispatching one chunk to a pool costs more than scanning it
+            Some(pool) if work.len() > 1 => {
                 let partials = pool.install(|| {
                     work.par_iter()
                         .map(|&(segment, start, end)| {
@@ -96,11 +97,11 @@ pub fn search_snapshot(
                     merge(&mut best, partial, limit);
                 }
             }
-            None => {
-                for segment in snapshot.segments() {
+            _ => {
+                for (segment, start, end) in work {
                     merge(
                         &mut best,
-                        scan_range(segment, 0..segment.len(), &tokens, cancel, limit),
+                        scan_range(segment, start..end, &tokens, cancel, limit),
                         limit,
                     );
                 }
@@ -229,6 +230,12 @@ fn match_whole(
 
 /// Matches every token anywhere in the name, in any order
 fn match_tokens(name: &[u8], orig: &[u8], tokens: &Tokens) -> Option<(Tier, usize)> {
+    // Reject with the longest token first: it is the best cheap proxy for
+    // the rarest one, so most non-matching rows stop after one search
+    for token in &tokens.ordered {
+        memmem::find(name, token.as_bytes())?;
+    }
+
     let mut worst = Tier::Exact;
     let mut first_hit = usize::MAX;
     let mut previous_end: Option<usize> = None;
@@ -372,7 +379,9 @@ impl Tokens {
 
         let mut normalized_bytes = Vec::new();
         normalize_into(&mut normalized_bytes, text.as_bytes());
-        let normalized = String::from_utf8_lossy(&normalized_bytes).into_owned();
+        // Separators are ASCII, so normalization never splits a UTF-8 sequence
+        let normalized =
+            String::from_utf8(normalized_bytes).expect("normalised query remains valid UTF-8");
         let sequence = {
             let mut sequence = sequence;
             sequence.dedup();

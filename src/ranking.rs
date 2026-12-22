@@ -17,8 +17,6 @@ pub enum Tier {
     MultiAny,
     Acronym,
     Fuzzy,
-    #[expect(dead_code, reason = "path matching is not wired up yet")]
-    Path,
 }
 
 impl Tier {
@@ -41,7 +39,6 @@ impl Tier {
             Self::MultiAny => Self::MultiOrdered,
             Self::Acronym => Self::MultiAny,
             Self::Fuzzy => Self::Acronym,
-            Self::Path => Self::Fuzzy,
         }
     }
 
@@ -87,6 +84,9 @@ fn starts_word(orig: &[u8], position: usize) -> bool {
     if position == 0 {
         return true;
     }
+    if position >= orig.len() {
+        return false;
+    }
     let previous = orig[position - 1];
     let current = orig[position];
     is_sep(previous)
@@ -95,7 +95,7 @@ fn starts_word(orig: &[u8], position: usize) -> bool {
 }
 
 fn ends_word(orig: &[u8], position: usize) -> bool {
-    if position >= orig.len() {
+    if position == 0 || position >= orig.len() {
         return true;
     }
     let previous = orig[position - 1];
@@ -111,7 +111,7 @@ fn ends_word(orig: &[u8], position: usize) -> bool {
 /// two names differ in length (non-ASCII lowercasing) the boundary check
 /// falls back to `name`.
 pub fn classify(name: &[u8], orig: &[u8], hit: usize, qlen: usize) -> Tier {
-    let end = hit + qlen;
+    let end = hit.saturating_add(qlen);
     let stem_end = name
         .iter()
         .rposition(|&byte| byte == b'.')

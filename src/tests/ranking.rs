@@ -27,6 +27,18 @@ fn camel_case_and_digits_are_word_boundaries() {
 }
 
 #[test]
+fn boundary_helpers_handle_the_ends_of_a_name() {
+    assert!(starts_word(b"report", 0));
+    assert!(!starts_word(b"report", 6));
+    assert!(ends_word(b"report", 0));
+    assert!(ends_word(b"report", 6));
+    assert!(ends_word(b"report", 7));
+    assert!(!ends_word(b"report", 3));
+    assert!(ends_word(b"report_final", 6));
+    assert!(ends_word(b"myReport", 2));
+}
+
+#[test]
 fn short_queries_gate_tiers() {
     assert!(!Tier::Substring.is_allowed(1));
     assert!(Tier::Prefix.is_allowed(1));
