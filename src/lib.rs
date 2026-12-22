@@ -16,6 +16,7 @@ mod error;
 mod identity;
 mod layout;
 mod providers;
+mod ranking;
 mod rules;
 mod theme;
 mod ui;

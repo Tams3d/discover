@@ -21,8 +21,15 @@ fn snapshot(rows: &[(&str, bool)]) -> Snapshot {
     snapshot
 }
 
+fn names(index: &Snapshot, results: Vec<ScoredRow>) -> Vec<String> {
+    results
+        .into_iter()
+        .filter_map(|scored| index.row(scored.id).map(|row| row.name().to_owned()))
+        .collect()
+}
+
 #[test]
-fn ranks_priority_then_prefix_then_substring() {
+fn ranks_exact_stem_then_priority_prefix_then_prefix() {
     let index = snapshot(&[
         ("video.mp4", false),
         ("steam_api64.dll", false),
@@ -30,12 +37,18 @@ fn ranks_priority_then_prefix_then_substring() {
         ("Steam Notes.txt", true),
     ]);
 
-    let ids = search_snapshot(&index, "STEAM", 3, None);
-    let names = ids
-        .into_iter()
-        .filter_map(|id| index.row(id).map(|row| row.name().to_owned()))
-        .collect::<Vec<_>>();
-    assert_eq!(names, ["Steam Notes.txt", "Steam.exe", "steam_api64.dll"]);
+    let names = names(&index, search_snapshot(&index, "STEAM", 3, None));
+    // Steam.exe is an exact stem match, which outranks a priority prefix
+    assert_eq!(names, ["Steam.exe", "Steam Notes.txt", "steam_api64.dll"]);
+}
+
+#[test]
+fn exact_names_rank_first() {
+    let index = snapshot(&[("foo bar.txt", false), ("my foo.txt", true), ("foo", false)]);
+    let names = names(&index, search_snapshot(&index, "foo", 3, None));
+
+    // The exact name beats even a priority row
+    assert_eq!(names.first().map(String::as_str), Some("foo"));
 }
 
 #[test]
@@ -69,35 +82,138 @@ fn stale_generation_cancels_the_scan() {
 }
 
 /// Straightforward single-threaded implementation used as the oracle
-fn naive_reference(snapshot: &Snapshot, query: &str, limit: usize) -> Vec<RowId> {
+fn naive_reference(snapshot: &Snapshot, query: &str, limit: usize) -> Vec<ScoredRow> {
     let tokens = Tokens::new(query);
     if tokens.is_empty() || limit == 0 {
         return Vec::new();
     }
+
     let mut candidates = snapshot
         .iter()
-        .filter_map(|row| {
-            let name = row.name_lower();
-            let offset = name.find(tokens.anchor())?;
-            if !tokens.ordered()[1..]
-                .iter()
-                .all(|token| name.contains(token.as_str()))
-            {
-                return None;
-            }
-            let tier = if row.flags().is_priority() {
-                0
-            } else if offset == 0 {
-                1
-            } else {
-                2
-            };
-            Some((tier, name.len(), row.id()))
-        })
+        .filter_map(|row| naive_match(&row, &tokens).map(|score| (score, row.id())))
         .collect::<Vec<_>>();
-    candidates.sort_unstable();
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     candidates.truncate(limit);
-    candidates.into_iter().map(|(_, _, id)| id).collect()
+    candidates
+        .into_iter()
+        .map(|(score, id)| ScoredRow { id, score })
+        .collect()
+}
+
+fn naive_match(row: &RowRef<'_>, tokens: &Tokens) -> Option<f32> {
+    let name = row.name_lower_bytes();
+    let orig = row.name_bytes();
+
+    let (tier, hit) = if tokens.sequence().len() == 1 {
+        let token = tokens.anchor();
+        let (tier, hit) = naive_sequence(name, orig, token.as_bytes())?;
+        if !tier.is_allowed(token.len()) {
+            return None;
+        }
+        (tier, hit)
+    } else {
+        match naive_whole(name, orig, tokens.normalized().as_bytes()) {
+            Some((tier, hit)) if tier.is_allowed(tokens.text().len()) => (tier, hit),
+            _ => naive_tokens(name, orig, tokens)?,
+        }
+    };
+
+    let kind = if row.flags().is_directory() {
+        Kind::Folder
+    } else {
+        Kind::File
+    };
+    let features = Features {
+        priority_dir: row.flags().is_priority(),
+        name_len: name.len(),
+        hit_pos: hit,
+        ..Features::default()
+    };
+    Some(ranking::score(tier, kind, &features))
+}
+
+fn naive_sequence(name: &[u8], orig: &[u8], needle: &[u8]) -> Option<(Tier, usize)> {
+    let text = std::str::from_utf8(name).ok()?;
+    let needle_text = std::str::from_utf8(needle).ok()?;
+    if let Some(hit) = text.find(needle_text) {
+        return Some((ranking::classify(name, orig, hit, needle.len()), hit));
+    }
+    if !name.contains(&b' ') {
+        return None;
+    }
+    let compact = name
+        .iter()
+        .copied()
+        .filter(|byte| *byte != b' ')
+        .collect::<Vec<_>>();
+    let hit = std::str::from_utf8(&compact).ok()?.find(needle_text)?;
+    Some((ranking::classify(&compact, orig, hit, needle.len()), hit))
+}
+
+fn naive_whole(name: &[u8], orig: &[u8], query: &[u8]) -> Option<(Tier, usize)> {
+    if query.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(name).ok()?;
+    let query_text = std::str::from_utf8(query).ok()?;
+    if let Some(hit) = text.find(query_text) {
+        return Some((ranking::classify(name, orig, hit, query.len()), hit));
+    }
+    if !name.iter().any(|byte| ranking::is_sep(*byte)) {
+        return None;
+    }
+    // Separators collapse into a single space, matching the engine
+    let mut normalized = Vec::with_capacity(name.len());
+    let mut after_separator = false;
+    for &byte in name {
+        if ranking::is_sep(byte) {
+            if !after_separator {
+                normalized.push(b' ');
+                after_separator = true;
+            }
+        } else {
+            normalized.push(byte);
+            after_separator = false;
+        }
+    }
+    let hit = std::str::from_utf8(&normalized).ok()?.find(query_text)?;
+    Some((ranking::classify(&normalized, orig, hit, query.len()), hit))
+}
+
+fn naive_tokens(name: &[u8], orig: &[u8], tokens: &Tokens) -> Option<(Tier, usize)> {
+    let text = std::str::from_utf8(name).ok()?;
+    let mut worst = Tier::Exact;
+    let mut first_hit = usize::MAX;
+    let mut previous_end: Option<usize> = None;
+    let mut ordered = true;
+    let mut adjacent = true;
+
+    for token in tokens.sequence() {
+        let hit = text.find(token.as_str())?;
+        let tier = ranking::classify(name, orig, hit, token.len());
+        if !tier.is_allowed(token.len()) {
+            return None;
+        }
+        worst = worst.max(tier);
+        first_hit = first_hit.min(hit);
+        if let Some(end) = previous_end {
+            if hit < end {
+                ordered = false;
+            } else if hit != end {
+                adjacent = false;
+            }
+        }
+        previous_end = Some(hit + token.len());
+    }
+
+    let tier = if adjacent && ordered {
+        worst.lift()
+    } else if ordered {
+        worst.max(Tier::MultiOrdered)
+    } else {
+        worst.max(Tier::MultiAny)
+    };
+    Some((tier, first_hit))
 }
 
 proptest! {

@@ -34,13 +34,15 @@ impl Provider for FileProvider {
             Some((self.generation.as_ref(), self.expected)),
         )
         .into_iter()
-        .filter_map(|id| {
-            let row = self.snapshot.row(id)?;
+        .filter_map(|scored| {
+            let row = self.snapshot.row(scored.id)?;
             let path = self
                 .snapshot
-                .path(id)
+                .path(scored.id)
                 .unwrap_or_else(|| row.name().to_owned());
-            Some(file_item(&path, row.name(), row.flags().is_directory()))
+            let mut item = file_item(&path, row.name(), row.flags().is_directory());
+            item.score = scored.score;
+            Some(item)
         })
         .collect()
     }
@@ -82,7 +84,9 @@ pub(super) fn compute_results(
     }
 
     for item in &mut items {
-        item.score *= frecency.boost(&item.id.0);
+        // Tiers are 80 points apart, so the frecency bonus is capped
+        let bonus = ((frecency.boost(&item.id.0) - 1.0) * 60.0).min(150.0);
+        item.score += bonus;
     }
 
     items.sort_by(|a, b| b.score.total_cmp(&a.score));

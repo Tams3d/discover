@@ -4,27 +4,20 @@ use super::AppEntry;
 
 /// Adds Store/UWP apps from the shell Apps folder, launched by AUMID
 #[cfg(windows)]
-pub(super) fn scan_packaged_apps(apps: &mut Vec<AppEntry>) {
-    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-
-    // SAFETY: COM is initialised for this thread here and balanced below
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-        tracing::debug!(?hr, "COM unavailable; skipping packaged apps");
-        return;
-    }
-
-    if let Err(err) = enumerate_packaged_apps(apps) {
+pub(super) fn scan_packaged_apps(
+    apps: &mut Vec<AppEntry>,
+    shortcut_exes: &std::collections::HashSet<String>,
+) {
+    if let Err(err) = enumerate_packaged_apps(apps, shortcut_exes) {
         tracing::debug!(%err, "failed to enumerate packaged apps");
     }
-
-    // SAFETY: balances the successful CoInitializeEx above
-    unsafe { CoUninitialize() };
 }
 
 #[cfg(windows)]
-fn enumerate_packaged_apps(apps: &mut Vec<AppEntry>) -> windows::core::Result<()> {
+fn enumerate_packaged_apps(
+    apps: &mut Vec<AppEntry>,
+    shortcut_exes: &std::collections::HashSet<String>,
+) -> windows::core::Result<()> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
         BHID_SFObject, FOLDERID_AppsFolder, IEnumIDList, IShellFolder, IShellItem, KF_FLAG_DEFAULT,
@@ -97,6 +90,15 @@ fn enumerate_packaged_apps(apps: &mut Vec<AppEntry>) -> windows::core::Result<()
         }
 
         if name_text.is_empty() || aumid_text.is_empty() {
+            continue;
+        }
+        // Skip apps a Start Menu shortcut already launches: the AUMID embeds
+        // the executable name (for example Microsoft.Office.WINWORD.EXE.15)
+        let aumid_lower = aumid_text.to_ascii_lowercase();
+        if shortcut_exes
+            .iter()
+            .any(|exe| aumid_lower.contains(exe.as_str()))
+        {
             continue;
         }
         apps.push(AppEntry {

@@ -2,8 +2,8 @@
 //!
 //! The snapshot is scanned in parallel chunks on a dedicated thread pool. Each
 //! work item keeps its own bounded top-k, and the partial heaps are merged
-//! into the final result set. Multi-word queries match every token anywhere
-//! in the name, in any order
+//! into the final result set. Ranking comes from [`crate::ranking`]: the match
+//! tier first, then item signals.
 
 use std::collections::BinaryHeap;
 use std::ops::Range;
@@ -14,63 +14,107 @@ use memchr::memmem;
 use rayon::prelude::*;
 
 use crate::index::{RowId, RowRef, Segment, Snapshot};
+use crate::ranking::{self, Features, Kind, Tier};
 
 /// Rows scanned between cancellation checks inside a chunk
 const CANCEL_INTERVAL: usize = 4_096;
 /// Rows per parallel work item
 const CHUNK: usize = 16_384;
 
-/// `(tier, name length, row id)`, smaller is better
-type Candidate = (u8, usize, RowId);
+/// A matching row and its ranking score
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScoredRow {
+    /// Global row id
+    pub id: RowId,
+    /// Ranking score, higher is better
+    pub score: f32,
+}
 
-/// Scans `snapshot` and returns the best matching row ids, best first
+/// One ranked candidate; ordered worst first so the heap's max is evictable
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    score: f32,
+    id: RowId,
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Candidate {}
+
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reversed score, then the row id for a deterministic order
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Scans `snapshot` and returns the best matching rows, best first
 pub fn search_snapshot(
     snapshot: &Snapshot,
     query: &str,
     limit: usize,
     cancel: Option<(&AtomicU64, u64)>,
-) -> Vec<RowId> {
+) -> Vec<ScoredRow> {
     let tokens = Tokens::new(query);
     if tokens.is_empty() || limit == 0 {
         return Vec::new();
     }
 
-    // Deltas override base rows, so the merged view is scanned sequentially
-    if snapshot.has_deltas() {
-        let mut results = scan_rows(snapshot.iter(), &tokens, cancel, limit);
-        results.sort_unstable();
-        return results.into_iter().map(|(_, _, id)| id).collect();
-    }
-
     let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(limit + 1);
-    match pool() {
-        Some(pool) => {
-            let work = work_items(snapshot);
-            let partials = pool.install(|| {
-                work.par_iter()
-                    .map(|&(segment, start, end)| {
-                        scan_range(segment, start..end, &tokens, cancel, limit)
-                    })
-                    .collect::<Vec<_>>()
-            });
-            for partial in partials {
-                merge(&mut best, partial, limit);
+    if snapshot.has_deltas() {
+        // Deltas override base rows, so the merged view is scanned sequentially
+        merge(
+            &mut best,
+            scan_rows(snapshot.iter(), &tokens, cancel, limit),
+            limit,
+        );
+    } else {
+        match pool() {
+            Some(pool) => {
+                let work = work_items(snapshot);
+                let partials = pool.install(|| {
+                    work.par_iter()
+                        .map(|&(segment, start, end)| {
+                            scan_range(segment, start..end, &tokens, cancel, limit)
+                        })
+                        .collect::<Vec<_>>()
+                });
+                for partial in partials {
+                    merge(&mut best, partial, limit);
+                }
             }
-        }
-        None => {
-            for segment in snapshot.segments() {
-                merge(
-                    &mut best,
-                    scan_range(segment, 0..segment.len(), &tokens, cancel, limit),
-                    limit,
-                );
+            None => {
+                for segment in snapshot.segments() {
+                    merge(
+                        &mut best,
+                        scan_range(segment, 0..segment.len(), &tokens, cancel, limit),
+                        limit,
+                    );
+                }
             }
         }
     }
 
-    let mut results = best.into_vec();
-    results.sort_unstable();
-    results.into_iter().map(|(_, _, id)| id).collect()
+    best.into_sorted_vec()
+        .into_iter()
+        .map(|candidate| ScoredRow {
+            id: candidate.id,
+            score: candidate.score,
+        })
+        .collect()
 }
 
 /// Dedicated pool: every core but one, with a floor of two threads
@@ -107,43 +151,116 @@ fn work_items(snapshot: &Snapshot) -> Vec<(&Segment, usize, usize)> {
     items
 }
 
-/// Matches one row against the query tokens
-///
-/// When the anchor misses, the name is retried with spaces removed so
-/// `myvideos` also matches `my videos`; `scratch` is reused per work item
-fn match_row(
-    row: RowRef<'_>,
-    anchor: &memmem::Finder<'_>,
-    rest: &[String],
-    scratch: &mut Vec<u8>,
-) -> Option<Candidate> {
+/// Matches one row and scores it
+fn match_row(row: RowRef<'_>, tokens: &Tokens, scratch: &mut Vec<u8>) -> Option<Candidate> {
     let name = row.name_lower_bytes();
-    let (haystack, offset) = match anchor.find(name) {
-        Some(offset) => (name, offset),
-        None => {
-            if !name.contains(&b' ') {
-                return None;
-            }
-            compact_into(scratch, name);
-            let offset = anchor.find(scratch.as_slice())?;
-            (scratch.as_slice(), offset)
+    let orig = row.name_bytes();
+
+    let (tier, hit) = if tokens.sequence().len() == 1 {
+        let token = tokens.anchor();
+        let (tier, hit) = match_sequence(name, orig, token.as_bytes(), scratch)?;
+        if !tier.is_allowed(token.len()) {
+            return None;
+        }
+        (tier, hit)
+    } else {
+        match match_whole(name, orig, tokens.normalized().as_bytes(), scratch) {
+            Some((tier, hit)) if tier.is_allowed(tokens.text().len()) => (tier, hit),
+            _ => match_tokens(name, orig, tokens)?,
         }
     };
-    if !rest
-        .iter()
-        .all(|token| memmem::find(haystack, token.as_bytes()).is_some())
-    {
+
+    let kind = if row.flags().is_directory() {
+        Kind::Folder
+    } else {
+        Kind::File
+    };
+    let features = Features {
+        priority_dir: row.flags().is_priority(),
+        name_len: name.len(),
+        hit_pos: hit,
+        ..Features::default()
+    };
+    Some(Candidate {
+        score: ranking::score(tier, kind, &features),
+        id: row.id(),
+    })
+}
+
+/// Matches one needle anywhere in the name, retrying without spaces
+fn match_sequence(
+    name: &[u8],
+    orig: &[u8],
+    needle: &[u8],
+    scratch: &mut Vec<u8>,
+) -> Option<(Tier, usize)> {
+    if let Some(hit) = memmem::find(name, needle) {
+        return Some((ranking::classify(name, orig, hit, needle.len()), hit));
+    }
+    // "myvideos" also matches "my videos"
+    if !name.contains(&b' ') {
         return None;
     }
-    // Priority rows (user documents) win, then prefix matches, then the rest
-    let tier = if row.flags().is_priority() {
-        0
-    } else if offset == 0 {
-        1
+    compact_into(scratch, name);
+    let hit = memmem::find(scratch, needle)?;
+    Some((ranking::classify(scratch, orig, hit, needle.len()), hit))
+}
+
+/// Tries the whole query with separators normalised to spaces
+fn match_whole(
+    name: &[u8],
+    orig: &[u8],
+    query: &[u8],
+    scratch: &mut Vec<u8>,
+) -> Option<(Tier, usize)> {
+    if query.is_empty() {
+        return None;
+    }
+    if let Some(hit) = memmem::find(name, query) {
+        return Some((ranking::classify(name, orig, hit, query.len()), hit));
+    }
+    if !name.iter().any(|byte| ranking::is_sep(*byte)) {
+        return None;
+    }
+    normalize_into(scratch, name);
+    let hit = memmem::find(scratch, query)?;
+    Some((ranking::classify(scratch, orig, hit, query.len()), hit))
+}
+
+/// Matches every token anywhere in the name, in any order
+fn match_tokens(name: &[u8], orig: &[u8], tokens: &Tokens) -> Option<(Tier, usize)> {
+    let mut worst = Tier::Exact;
+    let mut first_hit = usize::MAX;
+    let mut previous_end: Option<usize> = None;
+    let mut ordered = true;
+    let mut adjacent = true;
+
+    for token in tokens.sequence() {
+        let hit = memmem::find(name, token.as_bytes())?;
+        let tier = ranking::classify(name, orig, hit, token.len());
+        if !tier.is_allowed(token.len()) {
+            return None;
+        }
+        worst = worst.max(tier);
+        first_hit = first_hit.min(hit);
+        if let Some(end) = previous_end {
+            if hit < end {
+                ordered = false;
+            } else if hit != end {
+                adjacent = false;
+            }
+        }
+        previous_end = Some(hit + token.len());
+    }
+
+    let tier = if adjacent && ordered {
+        worst.lift()
+    } else if ordered {
+        worst.max(Tier::MultiOrdered)
     } else {
-        2
+        worst.max(Tier::MultiAny)
     };
-    Some((tier, name.len(), row.id()))
+    Some((tier, first_hit))
 }
 
 /// Bounded top-k over any row iterator
@@ -153,8 +270,6 @@ fn scan_rows<'a>(
     cancel: Option<(&AtomicU64, u64)>,
     limit: usize,
 ) -> Vec<Candidate> {
-    let anchor = memmem::Finder::new(tokens.anchor().as_bytes());
-    let rest = &tokens.ordered()[1..];
     let mut scratch = Vec::new();
     let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(limit + 1);
 
@@ -162,7 +277,7 @@ fn scan_rows<'a>(
         if position % CANCEL_INTERVAL == 0 && is_cancelled(cancel) {
             break;
         }
-        if let Some(candidate) = match_row(row, &anchor, rest, &mut scratch) {
+        if let Some(candidate) = match_row(row, tokens, &mut scratch) {
             best.push(candidate);
             if best.len() > limit {
                 best.pop();
@@ -206,6 +321,22 @@ fn compact_into(target: &mut Vec<u8>, name: &[u8]) {
     target.extend(name.iter().copied().filter(|byte| *byte != b' '));
 }
 
+fn normalize_into(target: &mut Vec<u8>, name: &[u8]) {
+    target.clear();
+    let mut after_separator = false;
+    for &byte in name {
+        if ranking::is_sep(byte) {
+            if !after_separator {
+                target.push(b' ');
+                after_separator = true;
+            }
+        } else {
+            target.push(byte);
+            after_separator = false;
+        }
+    }
+}
+
 fn is_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
     let Some((generation, expected)) = cancel else {
         return false;
@@ -213,20 +344,55 @@ fn is_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
     generation.load(Ordering::Relaxed) != expected
 }
 
-/// Query tokens ordered longest first
+/// Query tokens in both typed order and longest-first order
 ///
 /// The longest token is the best available proxy for the rarest one, so it is
-/// used as the anchor that rejects most rows with a single `memmem` search
+/// used as the anchor that rejects most rows with a single `memmem` search.
 struct Tokens {
+    /// Trimmed, lowercased query as typed
+    text: String,
+    /// Query with every separator collapsed to a space
+    normalized: String,
+    /// Tokens in typed order, without duplicates
+    sequence: Vec<String>,
+    /// Tokens sorted longest first
     ordered: Vec<String>,
 }
 
 impl Tokens {
     fn new(query: &str) -> Self {
-        let mut ordered: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let text = query.trim().to_lowercase();
+        let sequence = text
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let mut ordered = sequence.clone();
         ordered.sort_by_key(|token| std::cmp::Reverse(token.len()));
         ordered.dedup();
-        Self { ordered }
+
+        let mut normalized_bytes = Vec::new();
+        normalize_into(&mut normalized_bytes, text.as_bytes());
+        let normalized = String::from_utf8_lossy(&normalized_bytes).into_owned();
+        let sequence = {
+            let mut sequence = sequence;
+            sequence.dedup();
+            sequence
+        };
+
+        Self {
+            text,
+            normalized,
+            sequence,
+            ordered,
+        }
+    }
+
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn normalized(&self) -> &str {
+        &self.normalized
     }
 
     fn is_empty(&self) -> bool {
@@ -237,8 +403,8 @@ impl Tokens {
         &self.ordered[0]
     }
 
-    fn ordered(&self) -> &[String] {
-        &self.ordered
+    fn sequence(&self) -> &[String] {
+        &self.sequence
     }
 }
 

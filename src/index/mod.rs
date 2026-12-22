@@ -313,11 +313,16 @@ impl<'a> RowRef<'a> {
 
     /// Original-case file name
     pub fn name(self) -> &'a str {
+        // Names are written from `&str`, so the arena is always valid UTF-8
+        std::str::from_utf8(self.name_bytes()).unwrap_or_default()
+    }
+
+    /// Original-case name bytes, skipping the UTF-8 validation of the hot scan
+    pub fn name_bytes(self) -> &'a [u8] {
         let offsets = &self.segment.name_offsets;
         let start = offsets[self.local] as usize;
         let end = offsets[self.local + 1] as usize;
-        // Names are written from `&str`, so the arena is always valid UTF-8
-        std::str::from_utf8(&self.segment.names[start..end]).unwrap_or_default()
+        &self.segment.names[start..end]
     }
 
     /// Lowercase file name used for matching

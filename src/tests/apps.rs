@@ -1,15 +1,14 @@
 #[cfg(windows)]
 #[test]
 fn finds_packaged_apps() {
-    let mut apps = Vec::new();
-    super::packaged::scan_packaged_apps(&mut apps);
+    let apps = super::scan_apps();
+    let packaged = apps
+        .iter()
+        .filter(|app| app.launch.starts_with("shell:AppsFolder\\"))
+        .count();
 
     assert!(
-        !apps.is_empty(),
+        packaged > 0,
         "the Apps folder should contain at least one packaged app"
-    );
-    assert!(
-        apps.iter()
-            .all(|app| app.launch.starts_with("shell:AppsFolder\\"))
     );
 }

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 mod packaged;
 
 use super::{Action, CancelToken, Item, ItemId, Provider, Query};
+use crate::ranking::{self, Features, Kind};
 
 #[derive(Clone, Debug)]
 struct AppEntry {
@@ -40,10 +41,9 @@ impl Provider for AppProvider {
             if cancel.is_cancelled() {
                 break;
             }
-            let score = score_name(&app.name_lower, &needle);
-            if score <= 0.0 {
+            let Some(score) = score_app(app, &needle) else {
                 continue;
-            }
+            };
             // Packaged apps have no file to reveal, only a shell target
             let mut actions = vec![
                 Action::Open(app.launch.clone()),
@@ -65,40 +65,40 @@ impl Provider for AppProvider {
     }
 }
 
-fn score_name(name: &str, needle: &str) -> f32 {
-    if name == needle {
-        return 100.0;
+fn score_app(app: &AppEntry, needle: &str) -> Option<f32> {
+    let name = app.name_lower.as_bytes();
+    let orig = app.name.as_bytes();
+    let (tier, hit) = match app.name_lower.find(needle) {
+        Some(hit) => (ranking::classify(name, orig, hit, needle.len()), hit),
+        None if is_acronym(&app.name, needle) => (ranking::Tier::Acronym, 0),
+        None if is_subsequence(&app.name_lower, needle) => (ranking::Tier::Fuzzy, 0),
+        None => return None,
+    };
+    if !tier.is_allowed(needle.len()) {
+        return None;
     }
-    if name.starts_with(needle) {
-        return 80.0;
-    }
-    if name.contains(needle) {
-        return 50.0;
-    }
-    fuzzy_score(name, needle)
+    let features = Features {
+        name_len: app.name.len(),
+        hit_pos: hit,
+        ..Features::default()
+    };
+    Some(ranking::score(tier, Kind::App, &features))
 }
 
-fn fuzzy_score(name: &str, needle: &str) -> f32 {
+fn is_acronym(name: &str, needle: &str) -> bool {
+    let initials = name
+        .split(|character: char| character.is_whitespace() || matches!(character, '-' | '_' | '.'))
+        .filter_map(|word| word.chars().next())
+        .collect::<String>()
+        .to_lowercase();
+    !needle.is_empty() && initials.starts_with(needle)
+}
+
+fn is_subsequence(name: &str, needle: &str) -> bool {
     let mut it = name.chars();
-    let mut matched = 0usize;
-    for ch in needle.chars() {
-        let mut found = false;
-        for n in it.by_ref() {
-            if n == ch {
-                found = true;
-                matched += 1;
-                break;
-            }
-        }
-        if !found {
-            return 0.0;
-        }
-    }
-    if matched == needle.chars().count() {
-        20.0
-    } else {
-        0.0
-    }
+    needle
+        .chars()
+        .all(|wanted| it.by_ref().any(|found| found == wanted))
 }
 
 fn scan_apps() -> Vec<AppEntry> {
@@ -113,6 +113,10 @@ fn scan_apps() -> Vec<AppEntry> {
         roots.push(user.join("Desktop"));
     }
 
+    // COM is needed to resolve shortcuts and to enumerate packaged apps
+    #[cfg(windows)]
+    let _com = com_guard();
+    let mut shortcut_exes = std::collections::HashSet::new();
     let mut apps = Vec::new();
     for root in roots {
         let walker = ignore::WalkBuilder::new(root)
@@ -145,6 +149,20 @@ fn scan_apps() -> Vec<AppEntry> {
                 continue;
             };
             let name = stem.to_owned();
+            #[cfg(windows)]
+            {
+                // The executable this entry ends up launching
+                let target = if ext == "lnk" {
+                    shortcut_target(path)
+                } else {
+                    Some(path.to_path_buf())
+                };
+                if let Some(exe) =
+                    target.and_then(|target| target.file_name().map(|name| name.to_owned()))
+                {
+                    shortcut_exes.insert(exe.to_string_lossy().to_ascii_lowercase());
+                }
+            }
             let path = path.to_string_lossy().into_owned();
             apps.push(AppEntry {
                 name_lower: name.to_lowercase(),
@@ -156,11 +174,77 @@ fn scan_apps() -> Vec<AppEntry> {
     }
 
     #[cfg(windows)]
-    packaged::scan_packaged_apps(&mut apps);
+    packaged::scan_packaged_apps(&mut apps, &shortcut_exes);
 
     apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
     apps.dedup_by(|a, b| a.name_lower == b.name_lower && a.launch == b.launch);
     apps
+}
+
+/// Balances COM initialisation for the scanning thread
+#[cfg(windows)]
+struct ComGuard {
+    owned: bool,
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.owned {
+            // SAFETY: balances the successful CoInitializeEx in `com_guard`
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// Initialises COM for the scanning thread
+#[cfg(windows)]
+fn com_guard() -> Option<ComGuard> {
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+
+    // SAFETY: initialises COM for this thread; the guard balances it
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+        tracing::debug!(?hr, "COM unavailable; skipping shell app discovery");
+        return None;
+    }
+    // A changed mode means someone else owns the initialisation
+    Some(ComGuard { owned: hr.is_ok() })
+}
+
+/// Resolves the executable a shortcut points at
+#[cfg(windows)]
+fn shortcut_target(path: &std::path::Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{Interface, PCWSTR};
+
+    // SAFETY: COM was initialised by `com_guard`; the shell link object is
+    // created and released within this function
+    let link: IShellLinkW =
+        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let file: IPersistFile = link.cast().ok()?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: wide is a NUL-terminated UTF-16 path that outlives the call
+    unsafe { file.Load(PCWSTR(wide.as_ptr()), STGM_READ) }.ok()?;
+
+    let mut buffer = [0u16; 260];
+    // SAFETY: buffer is a valid writable UTF-16 buffer of the given length and
+    // the find-data pointer is optional
+    unsafe { link.GetPath(&mut buffer, std::ptr::null_mut(), 0) }.ok()?;
+    let end = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    if end == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buffer[..end])))
 }
 
 #[cfg(test)]
