@@ -368,7 +368,7 @@ impl Launcher {
         let window_handle = self.window_handle;
         let started = std::time::Instant::now();
         // Seconds for a full resize
-        const DURATION: f32 = 0.22;
+        const DURATION: f32 = 0.18;
 
         self.resize_task = Some(cx.spawn(async move |_, cx| {
             loop {
