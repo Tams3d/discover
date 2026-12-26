@@ -73,6 +73,8 @@ pub struct RowFlags(u8);
 impl RowFlags {
     const PRIORITY: u8 = 1;
     const DIRECTORY: u8 = 2;
+    /// The entry is indexed, but its contents are not
+    const PRUNED: u8 = 4;
 
     /// Sets the priority bit
     pub fn with_priority(self, priority: bool) -> Self {
@@ -92,6 +94,15 @@ impl RowFlags {
         }
     }
 
+    /// Sets the pruned bit for entries whose contents are excluded
+    pub fn with_pruned(self, pruned: bool) -> Self {
+        if pruned {
+            Self(self.0 | Self::PRUNED)
+        } else {
+            self
+        }
+    }
+
     /// Returns true when the row lives below a priority directory
     pub fn is_priority(self) -> bool {
         self.0 & Self::PRIORITY != 0
@@ -100,6 +111,11 @@ impl RowFlags {
     /// Returns true when the row is a directory
     pub fn is_directory(self) -> bool {
         self.0 & Self::DIRECTORY != 0
+    }
+
+    /// Returns true when the row's contents were excluded
+    pub fn is_pruned(self) -> bool {
+        self.0 & Self::PRUNED != 0
     }
 
     pub(crate) fn bits(self) -> u8 {
@@ -123,8 +139,10 @@ pub struct Segment {
     parents: Vec<RowId>,
     flags: Vec<RowFlags>,
     dead: Vec<bool>,
-    /// Source key (packed volume + FRN); zero for walked rows
+    /// Source key (volume letter and file reference); zero for walked rows
     sources: Vec<u64>,
+    /// Volume tags for [`Self::sources`]
+    volumes: Vec<u8>,
     names: Vec<u8>,
     name_offsets: Vec<u32>,
     names_lower: Vec<u8>,
@@ -165,8 +183,9 @@ impl Segment {
             + self.keys.capacity() * std::mem::size_of::<RowId>()
             + self.parents.capacity() * std::mem::size_of::<RowId>()
             + self.flags.capacity() * std::mem::size_of::<RowFlags>()
-            + self.dead.capacity() / 8
+            + self.dead.capacity() * std::mem::size_of::<bool>()
             + self.sources.capacity() * std::mem::size_of::<u64>()
+            + self.volumes.capacity()
             + self.names.capacity()
             + self.name_offsets.capacity() * std::mem::size_of::<u32>()
             + self.names_lower.capacity()
@@ -213,6 +232,10 @@ impl Segment {
         &self.sources
     }
 
+    pub(crate) fn volumes(&self) -> &[u8] {
+        &self.volumes
+    }
+
     pub(crate) fn names(&self) -> &[u8] {
         &self.names
     }
@@ -227,6 +250,7 @@ impl Segment {
         parents: Vec<RowId>,
         flags: Vec<RowFlags>,
         sources: Vec<u64>,
+        volumes: Vec<u8>,
         names: Vec<u8>,
         name_offsets: Vec<u32>,
     ) -> Result<Self, &'static str> {
@@ -234,6 +258,7 @@ impl Segment {
         if parents.len() != row_count
             || flags.len() != row_count
             || sources.len() != row_count
+            || volumes.len() != row_count
             || name_offsets.len() != row_count.checked_add(1).ok_or("too many rows")?
         {
             return Err("row columns differ in length");
@@ -241,8 +266,11 @@ impl Segment {
         if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err("row keys are not strictly increasing");
         }
-        if flags.iter().any(|flag| flag.bits() & !0b11 != 0) {
+        if flags.iter().any(|flag| flag.bits() & !0b111 != 0) {
             return Err("invalid row flags");
+        }
+        if volumes.iter().any(|&volume| volume > 26) {
+            return Err("invalid source volume");
         }
         if name_offsets.first().copied() != Some(0)
             || name_offsets
@@ -263,6 +291,7 @@ impl Segment {
             parents,
             flags,
             sources,
+            volumes,
             names,
             name_offsets,
             names_lower,
@@ -386,9 +415,10 @@ impl<'a> RowRef<'a> {
         self.segment.epoch
     }
 
-    /// Source key (packed volume + FRN); zero for walked rows
-    pub fn source(self) -> u64 {
-        self.segment.sources[self.local]
+    /// Source key (volume letter and file reference); zero for walked rows
+    pub fn source(self) -> u128 {
+        let volume = u128::from(self.segment.volumes[self.local]);
+        (volume << 64) | u128::from(self.segment.sources[self.local])
     }
 }
 
@@ -400,6 +430,7 @@ pub struct SegmentBuilder {
     flags: Vec<RowFlags>,
     dead: Vec<bool>,
     sources: Vec<u64>,
+    volumes: Vec<u8>,
     names: Vec<u8>,
     name_offsets: Vec<u32>,
     names_lower: Vec<u8>,
@@ -413,6 +444,26 @@ impl SegmentBuilder {
             name_offsets: vec![0],
             lower_offsets: vec![0],
             ..Self::default()
+        }
+    }
+
+    /// Creates a builder whose row columns have room for `rows` entries
+    pub fn with_capacity(rows: usize) -> Self {
+        let mut name_offsets = Vec::with_capacity(rows.saturating_add(1));
+        name_offsets.push(0);
+        let mut lower_offsets = Vec::with_capacity(rows.saturating_add(1));
+        lower_offsets.push(0);
+        Self {
+            keys: Vec::with_capacity(rows),
+            parents: Vec::with_capacity(rows),
+            flags: Vec::with_capacity(rows),
+            dead: Vec::with_capacity(rows),
+            sources: Vec::with_capacity(rows),
+            volumes: Vec::with_capacity(rows),
+            names: Vec::new(),
+            name_offsets,
+            names_lower: Vec::new(),
+            lower_offsets,
         }
     }
 
@@ -448,7 +499,7 @@ impl SegmentBuilder {
         flags: RowFlags,
         name: &str,
         name_lower: &str,
-        source: u64,
+        source: u128,
     ) {
         let name_offset = self
             .names
@@ -466,7 +517,8 @@ impl SegmentBuilder {
         self.parents.push(parent);
         self.flags.push(flags);
         self.dead.push(false);
-        self.sources.push(source);
+        self.sources.push(source as u64);
+        self.volumes.push((source >> 64) as u8);
         self.names.extend_from_slice(name.as_bytes());
         self.name_offsets.push(name_offset);
         self.names_lower.extend_from_slice(name_lower.as_bytes());
@@ -480,6 +532,7 @@ impl SegmentBuilder {
         self.flags.push(RowFlags::default());
         self.dead.push(true);
         self.sources.push(0);
+        self.volumes.push(0);
         self.name_offsets.push(self.names.len() as u32);
         self.lower_offsets.push(self.names_lower.len() as u32);
     }
@@ -495,17 +548,40 @@ impl SegmentBuilder {
     }
 
     fn finish_with_epoch(self, epoch: u64) -> Segment {
+        // Streaming callers grow the columns geometrically; return the spare
+        // capacity to the allocator instead of keeping it for the index lifetime
+        let mut keys = self.keys;
+        let mut parents = self.parents;
+        let mut flags = self.flags;
+        let mut dead = self.dead;
+        let mut sources = self.sources;
+        let mut volumes = self.volumes;
+        let mut names = self.names;
+        let mut name_offsets = self.name_offsets;
+        let mut names_lower = self.names_lower;
+        let mut lower_offsets = self.lower_offsets;
+        keys.shrink_to_fit();
+        parents.shrink_to_fit();
+        flags.shrink_to_fit();
+        dead.shrink_to_fit();
+        sources.shrink_to_fit();
+        volumes.shrink_to_fit();
+        names.shrink_to_fit();
+        name_offsets.shrink_to_fit();
+        names_lower.shrink_to_fit();
+        lower_offsets.shrink_to_fit();
         Segment {
             epoch,
-            keys: self.keys,
-            parents: self.parents,
-            flags: self.flags,
-            dead: self.dead,
-            sources: self.sources,
-            names: self.names,
-            name_offsets: self.name_offsets,
-            names_lower: self.names_lower,
-            lower_offsets: self.lower_offsets,
+            keys,
+            parents,
+            flags,
+            dead,
+            sources,
+            volumes,
+            names,
+            name_offsets,
+            names_lower,
+            lower_offsets,
         }
     }
 }

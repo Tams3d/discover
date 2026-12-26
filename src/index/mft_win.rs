@@ -5,13 +5,15 @@
 //! [`crate::index::usn`] module
 
 use std::collections::HashSet;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -32,34 +34,12 @@ const ROOT_RECORD: u64 = 5;
 /// Packs a drive letter and full MFT file reference into one source key
 ///
 /// The sequence number is part of the identity: when NTFS reuses a record
-/// number for a new file, its source key must not alias the old row. The
-/// volume occupies the top 5 bits and the remaining 59 bits are a deterministic
-/// hash of the complete low/high reference.
-pub fn pack_source(letter: char, file: usn::FileReference) -> u64 {
-    let volume = (letter.to_ascii_uppercase() as u64).saturating_sub(u64::from(b'A')) & 0x1f;
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in file
-        .low()
-        .to_le_bytes()
-        .into_iter()
-        .chain(file.high().to_le_bytes())
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    (volume << 59) | (hash & 0x07FF_FFFF_FFFF_FFFF)
-}
-
-/// Source key for a record, folding the volume root's sequence number
-///
-/// The root row is synthesised with sequence zero, so parent references to
-/// the real volume root must use the same key to link top-level entries
-fn source_key(letter: char, file: usn::FileReference) -> u64 {
-    if file.record_number() == ROOT_RECORD {
-        pack_source(letter, usn::FileReference::new(ROOT_RECORD, 0))
-    } else {
-        pack_source(letter, file)
-    }
+/// number for a new file, its source key must not alias the old row. NTFS
+/// file references are 64 bits, so the volume tag and the reference fit in
+/// a `u128` without hashing or truncation. Tag zero means "no source".
+pub fn pack_source(letter: char, file: usn::FileReference) -> u128 {
+    let volume = u128::from(((letter.to_ascii_uppercase() as u8).saturating_sub(b'A') + 1) & 0x1f);
+    (volume << 64) | u128::from(file.low())
 }
 
 /// Enumerates a volume's MFT and publishes the resulting segment
@@ -120,7 +100,8 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
     let _guard = HandleGuard(handle);
 
     let mut rows = Vec::new();
-    let mut seen: HashSet<u64> = HashSet::new();
+    let mut seen: HashSet<u128> = HashSet::new();
+    let mut root_key: Option<u128> = None;
     let mut data = MFT_ENUM_DATA_V0 {
         StartFileReferenceNumber: 0,
         LowUsn: 0,
@@ -158,14 +139,18 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
 
         let next = usn::next_file_reference(&buffer).unwrap_or(0);
         for record in usn::Records::new(&buffer[..bytes_returned as usize]) {
-            let key = source_key(letter, record.file);
-            if record.file.record_number() == ROOT_RECORD || !seen.insert(key) {
+            let key = pack_source(letter, record.file);
+            if record.file.record_number() == ROOT_RECORD {
+                root_key = Some(key);
+                continue;
+            }
+            if !seen.insert(key) {
                 continue;
             }
             let attributes = record.attributes;
             rows.push(RawRow {
                 key,
-                parent: source_key(letter, record.parent),
+                parent: pack_source(letter, record.parent),
                 name: record.name_lossy(),
                 is_dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
                 attributes: Attributes {
@@ -186,8 +171,12 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
         data.StartFileReferenceNumber = next;
     }
 
+    let root_key = match root_key {
+        Some(key) => key,
+        None => pack_source(letter, root_reference(letter)?),
+    };
     rows.push(RawRow {
-        key: source_key(letter, usn::FileReference::new(ROOT_RECORD, 0)),
+        key: root_key,
         parent: 0,
         name: format!("{letter}:"),
         is_dir: true,
@@ -196,21 +185,98 @@ fn collect_rows(letter: char) -> Result<Vec<RawRow>, CoreError> {
     Ok(rows)
 }
 
+/// Reads the real root file reference of an NTFS volume
+fn root_reference(letter: char) -> Result<usn::FileReference, CoreError> {
+    file_reference(Path::new(&format!("{letter}:\\")))
+}
+
+/// Reads the NTFS file reference of a file or directory
+pub fn file_reference(path: &Path) -> Result<usn::FileReference, CoreError> {
+    let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: path_wide is a NUL-terminated UTF-16 string; the other pointers
+    // are null and the access/share flags are plain constants
+    let handle = unsafe {
+        CreateFileW(
+            path_wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        return Err(CoreError::Mft(format!(
+            "failed to open {}: {err}",
+            path.display()
+        )));
+    }
+    let guard = HandleGuard(handle);
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data, a zeroed value is valid
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: guard holds a valid handle and info is a writable output buffer
+    let ok = unsafe { GetFileInformationByHandle(guard.0, &mut info) };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(CoreError::Mft(format!(
+            "failed to read the file reference of {}: {err}",
+            path.display()
+        )));
+    }
+    let low = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok(usn::FileReference::new(low, 0))
+}
+
+/// An open volume handle for journal queries and reads
+pub struct JournalVolume {
+    letter: char,
+    handle: HandleGuard,
+}
+
+impl std::fmt::Debug for JournalVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JournalVolume")
+            .field("letter", &self.letter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JournalVolume {
+    /// Opens a volume for journal access
+    pub fn open(letter: char) -> Result<Self, CoreError> {
+        Ok(Self {
+            letter,
+            handle: HandleGuard(open_volume(letter)?),
+        })
+    }
+
+    /// Reads the current journal id and next USN
+    pub fn query(&self) -> Result<JournalState, CoreError> {
+        query_journal_handle(self.handle.0)
+    }
+
+    /// Reads journal changes since a known position
+    pub fn read(&self, start: JournalState) -> Result<JournalRead, CoreError> {
+        read_journal_handle(self.handle.0, self.letter, start)
+    }
+}
+
 /// Polls a volume's USN journal and calls `on_change` when it advances
 ///
 /// The volume handle stays open inside the watcher thread, so nothing
 /// non-Send crosses a thread boundary
 pub fn spawn_journal_watcher(letter: char, on_change: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
-        let handle = match open_volume(letter) {
-            Ok(handle) => handle,
+        let volume = match JournalVolume::open(letter) {
+            Ok(volume) => volume,
             Err(err) => {
                 tracing::debug!(%err, "journal watcher unavailable");
                 return;
             }
         };
-        let _guard = HandleGuard(handle);
-        let mut last = match query_journal_handle(handle) {
+        let mut last = match volume.query() {
             Ok(state) => state,
             Err(err) => {
                 tracing::debug!(%err, "journal watcher unavailable");
@@ -220,7 +286,7 @@ pub fn spawn_journal_watcher(letter: char, on_change: impl Fn() + Send + 'static
 
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
-            match query_journal_handle(handle) {
+            match volume.query() {
                 Ok(state) => {
                     if state.journal_id != last.journal_id || state.next_usn != last.next_usn {
                         last = state;
@@ -247,9 +313,7 @@ pub struct JournalRead {
 
 /// Reads journal changes since a known position
 pub fn read_journal(letter: char, start: JournalState) -> Result<JournalRead, CoreError> {
-    let handle = open_volume(letter)?;
-    let _guard = HandleGuard(handle);
-    read_journal_handle(handle, letter, start)
+    JournalVolume::open(letter)?.read(start)
 }
 
 fn read_journal_handle(
@@ -306,12 +370,19 @@ fn read_journal_handle(
     // The first 8 bytes are the next USN
     let next_usn = usn::next_usn(&buffer).unwrap_or(start.next_usn);
     let changes = usn::Records::new(&buffer[..returned])
-        .map(|record| JournalChange {
-            file: source_key(letter, record.file),
-            parent: source_key(letter, record.parent),
-            name: record.name_lossy(),
-            reason: record.reason,
-            is_dir: record.attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+        .map(|record| {
+            let attributes = record.attributes;
+            JournalChange {
+                file: pack_source(letter, record.file),
+                parent: pack_source(letter, record.parent),
+                name: record.name_lossy(),
+                reason: record.reason,
+                is_dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+                attributes: Attributes {
+                    hidden: attributes & FILE_ATTRIBUTE_HIDDEN != 0,
+                    system: attributes & FILE_ATTRIBUTE_SYSTEM != 0,
+                },
+            }
         })
         .collect();
 
@@ -320,9 +391,7 @@ fn read_journal_handle(
 
 /// Reads the current journal position of a volume
 pub fn query_journal(letter: char) -> Result<JournalState, CoreError> {
-    let handle = open_volume(letter)?;
-    let _guard = HandleGuard(handle);
-    query_journal_handle(handle)
+    JournalVolume::open(letter)?.query()
 }
 
 /// Reads the current journal id and next USN of an open volume

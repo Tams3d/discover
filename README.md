@@ -63,6 +63,7 @@ cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 ```
 
-There is no CI: run those commands before sending a change. The installer is
-built with NSIS through `installer\build.ps1`. Release history and versioning
-live in [CHANGELOG.md](CHANGELOG.md).
+A tag-driven GitHub workflow builds and publishes releases; run those checks
+locally before pushing. The installer is built with NSIS through
+`installer\build.ps1`. Release history and versioning live in
+[CHANGELOG.md](CHANGELOG.md).

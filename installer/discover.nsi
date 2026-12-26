@@ -32,6 +32,8 @@ CRCCheck on
 
 Var RemoveData
 Var RemoveDataCheckbox
+Var LicenseText
+Var LicenseCheckbox
 
 VIProductVersion "${BASEVERSION}.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
@@ -60,12 +62,6 @@ BrandingText "${APP_NAME} ${VERSION} - ${APP_PUBLISHER}"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to ${APP_NAME} ${VERSION}"
 !define MUI_WELCOMEPAGE_TEXT "A fast launcher for your apps and files.$\r$\n$\r$\nSetup installs ${APP_NAME} for your user only, so no administrator rights are needed, and takes less than a minute."
 
-!define MUI_LICENSEPAGE_CHECKBOX
-
-; Best effort: tick the acceptance box so Next is ready immediately. If the
-; control id ever changes, nothing happens and the box stays manual.
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW LicensePageShow
-
 !define MUI_FINISHPAGE_TITLE "${APP_NAME} is ready"
 !define MUI_FINISHPAGE_TEXT "${APP_NAME} keeps running in the background. Press Ctrl+Space to show it."
 !define MUI_FINISHPAGE_LINK "Contribute on GitHub"
@@ -75,7 +71,7 @@ BrandingText "${APP_NAME} ${VERSION} - ${APP_PUBLISHER}"
 !define MUI_FINISHPAGE_NOREBOOTSUPPORT
 
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_LICENSE "..\LICENSE"
+Page custom LicensePageCreate LicensePageLeave
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -87,9 +83,68 @@ UninstPage custom un.RemoveDataPageCreate un.RemoveDataPageLeave
 
 !insertmacro MUI_LANGUAGE "English"
 
-Function LicensePageShow
-  GetDlgItem $0 $HWNDPARENT 1030
-  SendMessage $0 ${BM_CLICK} 0 0
+Function LicensePageCreate
+  !insertmacro MUI_HEADER_TEXT "License Agreement" "Please review the license terms before installing ${APP_NAME}."
+
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+
+  ${NSD_CreateLabel} 0 0 100% 30u "$(^LicenseTextCB)"
+  Pop $0
+  SetCtlColors $0 "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
+
+  ${NSD_CreateRichEdit} 0 32u 100% 82u ""
+  Pop $LicenseText
+  ${NSD_RichEd_SetSystemBackgroundColor} $LicenseText
+  ${NSD_RichEd_SetTextLimit} $LicenseText 0x7FFFFFFE
+  ${NSD_Edit_SetReadOnly} $LicenseText 1
+
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\LICENSE "..\LICENSE"
+  FileOpen $0 "$PLUGINSDIR\LICENSE" r
+  ${If} $0 != ""
+    ${Do}
+      ClearErrors
+      FileRead $0 $1
+      ${If} ${Errors}
+        ${ExitDo}
+      ${EndIf}
+      SendMessage $LicenseText ${EM_SETSEL} -1 -1
+      SendMessage $LicenseText ${EM_REPLACESEL} 0 "STR:$1"
+    ${Loop}
+    FileClose $0
+    SendMessage $LicenseText ${EM_SETSEL} 0 0
+  ${EndIf}
+
+  ${NSD_CreateCheckbox} 0 118u 100% 14u "$(^AcceptBtn)"
+  Pop $LicenseCheckbox
+  SetCtlColors $LicenseCheckbox "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
+  ${NSD_Check} $LicenseCheckbox
+  ${NSD_OnClick} $LicenseCheckbox LicenseCheckboxClick
+  Call LicenseCheckboxClick
+
+  nsDialogs::Show
+FunctionEnd
+
+Function LicenseCheckboxClick
+  Pop $0
+  ${NSD_GetState} $LicenseCheckbox $1
+  GetDlgItem $0 $HWNDPARENT 1
+  ${If} $1 == ${BST_CHECKED}
+    EnableWindow $0 1
+  ${Else}
+    EnableWindow $0 0
+  ${EndIf}
+FunctionEnd
+
+Function LicensePageLeave
+  ; The next button stays disabled while the box is clear; restore it for the
+  ; page we return to when the user goes back
+  GetDlgItem $0 $HWNDPARENT 1
+  EnableWindow $0 1
 FunctionEnd
 
 ; Install

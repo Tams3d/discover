@@ -6,7 +6,7 @@ fn rules() -> Rules {
     Rules::new(RulesConfig::default()).expect("default rules build")
 }
 
-fn row(key: u64, parent: u64, name: &str, is_dir: bool) -> RawRow {
+fn row(key: u128, parent: u128, name: &str, is_dir: bool) -> RawRow {
     RawRow {
         key,
         parent,

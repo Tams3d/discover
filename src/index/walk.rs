@@ -158,7 +158,8 @@ pub fn scan_root(
         let priority = root_priority || is_priority_path(&row.path, priority_prefixes);
         let flags = RowFlags::default()
             .with_priority(priority)
-            .with_directory(true);
+            .with_directory(true)
+            .with_pruned(true);
         builder.push(
             id,
             row.parent,

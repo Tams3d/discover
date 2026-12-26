@@ -14,10 +14,10 @@ use crate::rules::{Attributes, Decision, Rules};
 /// One entry from a scan source, before exclusions and id assignment
 #[derive(Clone, Debug)]
 pub struct RawRow {
-    /// Source-unique key (an MFT record number, or a synthetic counter)
-    pub key: u64,
+    /// Source-unique key (an MFT file reference, or a synthetic counter)
+    pub key: u128,
     /// Parent source key. Zero (or the row's own key) marks a root
-    pub parent: u64,
+    pub parent: u128,
     /// File name, or the full path for a root row
     pub name: String,
     /// Whether the entry is a directory
@@ -59,7 +59,7 @@ pub fn build_segment(
         "raw row count exceeds the 4 GiB index segment limit"
     );
 
-    let mut lookup: HashMap<u64, u32> = HashMap::with_capacity(count);
+    let mut lookup: HashMap<u128, u32> = HashMap::with_capacity(count);
     for (position, row) in rows.iter().enumerate() {
         let position = u32::try_from(position).expect("row index fits in u32");
         lookup.insert(row.key, position);
@@ -184,7 +184,8 @@ pub fn build_segment(
                             parent_local,
                             flags: RowFlags::default()
                                 .with_priority(priority)
-                                .with_directory(rows[node].is_dir),
+                                .with_directory(rows[node].is_dir)
+                                .with_pruned(decision == Decision::Prune),
                         });
                         stack.push(Step::Exit { base_len });
                         if decision == Decision::Keep {
@@ -213,7 +214,7 @@ pub fn build_segment(
     drop((lookup, offsets, cursor, children, roots, state, stack, path));
 
     let start = ids.allocate_many(kept.len());
-    let mut builder = SegmentBuilder::new();
+    let mut builder = SegmentBuilder::with_capacity(kept.len());
     for entry in kept {
         let source = rows[entry.node].key;
         let name = std::mem::take(&mut rows[entry.node].name);
@@ -231,7 +232,7 @@ pub fn build_segment(
 fn has_excluded_ancestor(
     node: usize,
     rows: &[RawRow],
-    lookup: &HashMap<u64, u32>,
+    lookup: &HashMap<u128, u32>,
     state: &[u8],
 ) -> bool {
     let mut current = node;

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{self, Config};
 use crate::index::cache::{self, JournalState, VolumeJournal};
@@ -77,7 +77,12 @@ fn run_indexer(index: Arc<Index>, config: config::Shared) {
             .map(|journal| (journal.letter, journal.state))
             .collect(),
     ));
-    spawn_watchers(&index, &journals_before_scan, Arc::clone(&watermarks));
+    spawn_watchers(
+        &index,
+        &journals_before_scan,
+        Arc::clone(&watermarks),
+        &config,
+    );
 
     // Later rebuilds are requested by the tray, the config or a watcher
     let mut last_scan: Option<std::time::Instant> = None;
@@ -190,6 +195,7 @@ fn spawn_watchers(
     index: &Arc<Index>,
     journals: &[VolumeJournal],
     watermarks: Arc<Mutex<HashMap<char, JournalState>>>,
+    config: &config::Shared,
 ) {
     let directory_index = Arc::clone(index);
     crate::watcher::spawn_dirs(
@@ -209,6 +215,7 @@ fn spawn_watchers(
                     Arc::clone(index),
                     journal.state,
                     Arc::clone(&watermarks),
+                    config.clone(),
                 ),
                 None => {
                     let journal_index = Arc::clone(index);
@@ -220,7 +227,7 @@ fn spawn_watchers(
         }
     }
     #[cfg(not(windows))]
-    let _ = (journals, watermarks);
+    let _ = (journals, watermarks, config);
 
     // Safety net: periodic rescans catch anything the watchers missed
     let periodic = Arc::clone(index);
@@ -239,8 +246,19 @@ fn spawn_delta_watcher(
     index: Arc<Index>,
     start: JournalState,
     watermarks: Arc<Mutex<HashMap<char, JournalState>>>,
+    config: config::Shared,
 ) {
     std::thread::spawn(move || {
+        let volume = match mft_win::JournalVolume::open(letter) {
+            Ok(volume) => volume,
+            Err(err) => {
+                tracing::debug!(%err, "journal unavailable; stopping live updates");
+                return;
+            }
+        };
+        let priority_prefixes = roots::priority_prefixes();
+        let mut rules_hash = config.load().settings_hash();
+        let mut rules = rules_for(&config.load_full());
         let mut state = start;
         let (snapshot, mut generation) = index.snapshot_and_generation();
         let mut sources = SourceMap::build(&snapshot);
@@ -255,7 +273,7 @@ fn spawn_delta_watcher(
                 generation = next_generation;
                 match lock(&watermarks).get(&letter).copied() {
                     Some(watermark) => state = watermark,
-                    None => match mft_win::query_journal(letter) {
+                    None => match volume.query() {
                         Ok(current) => state = current,
                         Err(err) => {
                             tracing::warn!(%err, "journal unavailable; stopping live updates");
@@ -266,17 +284,37 @@ fn spawn_delta_watcher(
                 continue;
             }
 
-            match mft_win::read_journal(letter, state) {
+            match volume.read(state) {
                 Ok(read) => {
                     state.next_usn = read.next_usn;
                     if read.changes.is_empty() {
                         continue;
                     }
                     let changes = read.changes;
+                    let mut needs_rescan = false;
                     let outcome =
                         index.apply_delta_for_generation(generation, |snapshot, epoch| {
-                            delta::build_delta(changes, &mut sources, snapshot, index.ids(), epoch)
+                            let current = config.load();
+                            let hash = current.settings_hash();
+                            if hash != rules_hash {
+                                rules = rules_for(&current);
+                                rules_hash = hash;
+                            }
+                            let built = delta::build_delta(
+                                changes,
+                                &rules,
+                                &priority_prefixes,
+                                &mut sources,
+                                snapshot,
+                                index.ids(),
+                                epoch,
+                            );
+                            needs_rescan = built.needs_rescan;
+                            built.segment
                         });
+                    if needs_rescan {
+                        index.request_rescan();
+                    }
                     match outcome {
                         DeltaApply::Applied(next) => {
                             generation = next;
@@ -296,7 +334,10 @@ fn spawn_delta_watcher(
                     if !index.is_indexing() {
                         index.request_rescan();
                     }
-                    std::thread::sleep(Duration::from_secs(30));
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while index.generation() == generation && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
             }
         }

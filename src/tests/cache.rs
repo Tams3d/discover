@@ -10,7 +10,8 @@ fn sample_snapshot() -> Snapshot {
         let parent = if position == 0 { 0 } else { 1 };
         let flags = RowFlags::default()
             .with_priority(position == 0)
-            .with_directory(position == 2);
+            .with_directory(position == 2)
+            .with_pruned(position == 1);
         if position == 0 {
             // A source key proves it survives the round trip
             builder.push_sourced(key, parent, flags, name, &name.to_lowercase(), 42);
@@ -79,6 +80,7 @@ fn round_trips_segments() {
     assert_eq!(rows[0].name_lower(), "alpha.txt");
     assert_eq!(rows[0].source(), 42);
     assert!(rows[0].flags().is_priority());
+    assert!(rows[1].flags().is_pruned());
     assert!(rows[2].flags().is_directory());
     assert_eq!(rows[1].parent(), 1);
 
@@ -190,7 +192,7 @@ struct RawSegment {
     keys: Vec<u64>,
     parents: Vec<u64>,
     flags: Vec<u8>,
-    sources: Vec<u64>,
+    sources: Vec<u128>,
     names: Vec<u8>,
     offsets: Vec<u32>,
 }
@@ -207,7 +209,10 @@ impl RawSegment {
         }
         out.extend_from_slice(&self.flags);
         for source in &self.sources {
-            out.extend_from_slice(&source.to_le_bytes());
+            out.extend_from_slice(&(*source as u64).to_le_bytes());
+        }
+        for source in &self.sources {
+            out.push((*source >> 64) as u8);
         }
         out.extend_from_slice(&(self.names.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.names);

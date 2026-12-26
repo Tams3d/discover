@@ -6,7 +6,7 @@
 //! journal position, and a CRC32 trailer covers the whole file, so a corrupt
 //! or stale file is rejected instead of producing a broken index
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +17,9 @@ use crate::index::{RowFlags, RowId, Segment, Snapshot, lock};
 
 /// Format marker; the version byte that follows is the only version
 const MAGIC: &[u8; 8] = b"DSCVCH\0\0";
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
+/// Magic, version, rules hash, journal count and segment count
+const HEADER_BYTES: usize = MAGIC.len() + 1 + 8 + 4 + 4;
 
 /// Hard caps applied to the untrusted cache file and its parsed structures
 const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -113,7 +115,7 @@ fn load_from(
     if bytes.len() as u64 > MAX_CACHE_BYTES {
         return Err(CoreError::InvalidCache("file too large"));
     }
-    if bytes.len() < MAGIC.len() + 13 {
+    if bytes.len() < HEADER_BYTES + 4 {
         return Err(CoreError::InvalidCache("file too short"));
     }
     if &bytes[..MAGIC.len()] != MAGIC {
@@ -199,6 +201,7 @@ fn load_from(
             part.parents,
             part.flags,
             part.sources,
+            part.volumes,
             part.names,
             part.name_offsets,
         )
@@ -210,44 +213,67 @@ fn load_from(
 }
 
 fn validate_snapshot(snapshot: &Snapshot) -> Result<(), CoreError> {
-    // One map tracks duplicate ids and walk state: 0 = unvisited, 1 = on the
-    // current parent chain, 2 = validated
-    let mut states: HashMap<RowId, u8> = HashMap::new();
     let mut rows = 0usize;
     for segment in snapshot.segments() {
         rows = rows
             .checked_add(segment.len())
             .ok_or(CoreError::InvalidCache("too many rows"))?;
-        for row in segment.rows() {
-            if states.insert(row.id(), 0).is_some() {
-                return Err(CoreError::InvalidCache("duplicate row id"));
-            }
-        }
     }
     if rows > MAX_TOTAL_ROWS {
         return Err(CoreError::InvalidCache("too many rows"));
     }
+    // Keys are strictly increasing inside each segment, so a single segment
+    // cannot repeat an id; across segments check the union
+    if snapshot.segments().len() > 1 {
+        let mut seen = HashSet::with_capacity(rows);
+        for segment in snapshot.segments() {
+            for row in segment.rows() {
+                if !seen.insert(row.id()) {
+                    return Err(CoreError::InvalidCache("duplicate row id"));
+                }
+            }
+        }
+    }
+    // Walk state is kept only for rows that take part in a parent chain:
+    // 0 = unvisited, 1 = on the current chain, 2 = validated
+    let mut states: HashMap<RowId, u8> = HashMap::new();
     for segment in snapshot.segments() {
         for row in segment.rows() {
-            if states.get(&row.id()).copied() == Some(2) {
+            let parent = row.parent();
+            if parent == 0 {
+                continue;
+            }
+            let id = row.id();
+            if states.get(&id).copied() == Some(2) {
                 continue;
             }
             let mut chain = Vec::new();
-            let mut current = row.id();
-            while current != 0 {
+            let mut current = id;
+            let mut next = parent;
+            loop {
                 match states.get(&current).copied() {
-                    Some(0) => {
+                    None | Some(0) => {
                         states.insert(current, 1);
                         chain.push(current);
-                        let Some(node) = snapshot.row(current) else {
-                            return Err(CoreError::InvalidCache("missing parent row"));
-                        };
-                        current = node.parent();
                     }
                     Some(1) => return Err(CoreError::InvalidCache("parent cycle")),
                     Some(2) => break,
                     Some(_) => return Err(CoreError::InvalidCache("invalid parent graph")),
-                    None => return Err(CoreError::InvalidCache("missing parent row")),
+                }
+                if next == 0 {
+                    break;
+                }
+                current = next;
+                match states.get(&current).copied() {
+                    None | Some(0) => {
+                        let Some(node) = snapshot.row(current) else {
+                            return Err(CoreError::InvalidCache("missing parent row"));
+                        };
+                        next = node.parent();
+                    }
+                    Some(1) => return Err(CoreError::InvalidCache("parent cycle")),
+                    Some(2) => break,
+                    Some(_) => return Err(CoreError::InvalidCache("invalid parent graph")),
                 }
             }
             for key in chain {
@@ -383,6 +409,7 @@ fn write_segment<W: Write>(out: &mut CrcWriter<W>, segment: &Segment) -> Result<
     for source in segment.sources() {
         out.write_all(&source.to_le_bytes())?;
     }
+    out.write_all(segment.volumes())?;
     let names_len = u32::try_from(segment.names().len())
         .map_err(|_| CoreError::InvalidCache("name arena exceeds 4 GiB"))?;
     out.write_all(&names_len.to_le_bytes())?;
@@ -408,10 +435,11 @@ fn read_segment(reader: &mut Reader<'_>) -> Option<SegmentParts> {
     }
     let parents = read_u64_vec(reader, count)?;
     let flags = read_u8_vec(reader, count)?;
-    if flags.iter().any(|bits| bits & !0b11 != 0) {
+    if flags.iter().any(|bits| bits & !0b111 != 0) {
         return None;
     }
     let sources = read_u64_vec(reader, count)?;
+    let volumes = read_u8_vec(reader, count)?;
 
     let names_len = reader.u32()? as usize;
     let names = reader.bytes(names_len)?.to_vec();
@@ -445,6 +473,7 @@ fn read_segment(reader: &mut Reader<'_>) -> Option<SegmentParts> {
         parents,
         flags: flags.into_iter().map(RowFlags::from_bits).collect(),
         sources,
+        volumes,
         names,
         name_offsets,
     })
@@ -455,6 +484,7 @@ struct SegmentParts {
     parents: Vec<RowId>,
     flags: Vec<RowFlags>,
     sources: Vec<u64>,
+    volumes: Vec<u8>,
     names: Vec<u8>,
     name_offsets: Vec<u32>,
 }
