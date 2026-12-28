@@ -2,7 +2,11 @@
 ;
 ; Build:
 ;   cargo build --release
+;   mkdir dist
 ;   makensis /DVERSION=0.1.0 installer\discover.nsi
+;
+; Pre-releases also need a numeric BASEVERSION:
+;   makensis /DVERSION=0.2.0-rc.1 /DBASEVERSION=0.2.0 installer\discover.nsi
 ;
 ; NSIS is zlib-licensed (OSI approved).
 
@@ -14,6 +18,7 @@ CRCCheck on
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 !include "nsDialogs.nsh"
+!include "Sections.nsh"
 
 !ifndef VERSION
   !define VERSION "0.0.0"
@@ -32,8 +37,6 @@ CRCCheck on
 
 Var RemoveData
 Var RemoveDataCheckbox
-Var LicenseText
-Var LicenseCheckbox
 
 VIProductVersion "${BASEVERSION}.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
@@ -50,28 +53,31 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 ShowInstDetails show
 ShowUninstDetails show
-BrandingText "${APP_NAME} ${VERSION} - ${APP_PUBLISHER}"
+BrandingText "${APP_NAME} ${VERSION} | ${APP_PUBLISHER}"
 
 ; Wizard look
 
 !define MUI_ABORTWARNING
+!define MUI_UNABORTWARNING
 !define MUI_HEADERIMAGE
 !define MUI_HEADERIMAGE_BITMAP "assets\header.bmp"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "assets\welcome.bmp"
 
 !define MUI_WELCOMEPAGE_TITLE "Welcome to ${APP_NAME} ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "A fast launcher for your apps and files.$\r$\n$\r$\nSetup installs ${APP_NAME} for your user only, so no administrator rights are needed, and takes less than a minute."
+!define MUI_WELCOMEPAGE_TEXT "A fast launcher for your apps and files.$\r$\n$\r$\nSetup installs ${APP_NAME} for your user only, so no administrator rights are needed.$\r$\n$\r$\n${APP_NAME} runs on your device with no network features or telemetry. Your cache, history and logs stay on this PC."
 
 !define MUI_FINISHPAGE_TITLE "${APP_NAME} is ready"
-!define MUI_FINISHPAGE_TEXT "${APP_NAME} keeps running in the background. Press Ctrl+Space to show it."
-!define MUI_FINISHPAGE_LINK "Contribute on GitHub"
+!define MUI_FINISHPAGE_TEXT "${APP_NAME} runs in the background once started. Press Ctrl+Space to show it."
+!define MUI_FINISHPAGE_LINK "Star Discover on GitHub"
 !define MUI_FINISHPAGE_LINK_LOCATION "${APP_REPOSITORY}"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Start ${APP_NAME}"
 !define MUI_FINISHPAGE_NOREBOOTSUPPORT
 
 !insertmacro MUI_PAGE_WELCOME
-Page custom LicensePageCreate LicensePageLeave
+!define MUI_LICENSEPAGE_CHECKBOX
+!insertmacro MUI_PAGE_LICENSE "..\LICENSE"
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ComponentsPageShow
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -83,75 +89,38 @@ UninstPage custom un.RemoveDataPageCreate un.RemoveDataPageLeave
 
 !insertmacro MUI_LANGUAGE "English"
 
-Function LicensePageCreate
-  !insertmacro MUI_HEADER_TEXT "License Agreement" "Please review the license terms before installing ${APP_NAME}."
-
-  nsDialogs::Create 1018
+; Close a running copy so its exe can be replaced or deleted
+!macro DEFINE_CLOSE_APP un
+Function ${un}CloseApp
+  IfFileExists "$INSTDIR\${APP_EXE}" 0 done
+  ClearErrors
+  FileOpen $0 "$INSTDIR\${APP_EXE}" a
+  IfErrors 0 unlocked
+  MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "${APP_NAME} is running. Select OK to close it and continue." /SD IDOK IDOK close
+  Abort
+  close:
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE}'
   Pop $0
-  ${If} $0 == error
-    Abort
-  ${EndIf}
-
-  ${NSD_CreateLabel} 0 0 100% 30u "$(^LicenseTextCB)"
-  Pop $0
-  SetCtlColors $0 "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
-
-  ${NSD_CreateRichEdit} 0 32u 100% 82u ""
-  Pop $LicenseText
-  ${NSD_RichEd_SetSystemBackgroundColor} $LicenseText
-  ${NSD_RichEd_SetTextLimit} $LicenseText 0x7FFFFFFE
-  ${NSD_Edit_SetReadOnly} $LicenseText 1
-
-  InitPluginsDir
-  File /oname=$PLUGINSDIR\LICENSE "..\LICENSE"
-  FileOpen $0 "$PLUGINSDIR\LICENSE" r
-  ${If} $0 != ""
-    ${Do}
-      ClearErrors
-      FileRead $0 $1
-      ${If} ${Errors}
-        ${ExitDo}
-      ${EndIf}
-      SendMessage $LicenseText ${EM_SETSEL} -1 -1
-      SendMessage $LicenseText ${EM_REPLACESEL} 0 "STR:$1"
-    ${Loop}
-    FileClose $0
-    SendMessage $LicenseText ${EM_SETSEL} 0 0
-  ${EndIf}
-
-  ${NSD_CreateCheckbox} 0 118u 100% 14u "$(^AcceptBtn)"
-  Pop $LicenseCheckbox
-  SetCtlColors $LicenseCheckbox "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
-  ${NSD_Check} $LicenseCheckbox
-  ${NSD_OnClick} $LicenseCheckbox LicenseCheckboxClick
-  Call LicenseCheckboxClick
-
-  nsDialogs::Show
+  Sleep 1000
+  ClearErrors
+  FileOpen $0 "$INSTDIR\${APP_EXE}" a
+  IfErrors 0 unlocked
+  MessageBox MB_OK|MB_ICONSTOP "Could not close ${APP_NAME}. Exit it from the tray and run this again." /SD IDOK
+  Abort
+  unlocked:
+  FileClose $0
+  done:
 FunctionEnd
-
-Function LicenseCheckboxClick
-  Pop $0
-  ${NSD_GetState} $LicenseCheckbox $1
-  GetDlgItem $0 $HWNDPARENT 1
-  ${If} $1 == ${BST_CHECKED}
-    EnableWindow $0 1
-  ${Else}
-    EnableWindow $0 0
-  ${EndIf}
-FunctionEnd
-
-Function LicensePageLeave
-  ; The next button stays disabled while the box is clear; restore it for the
-  ; page we return to when the user goes back
-  GetDlgItem $0 $HWNDPARENT 1
-  EnableWindow $0 1
-FunctionEnd
+!macroend
+!insertmacro DEFINE_CLOSE_APP ""
+!insertmacro DEFINE_CLOSE_APP "un."
 
 ; Install
 
 Section "Discover (required)" SEC_CORE
   SectionIn RO
   SetShellVarContext current
+  Call CloseApp
 
   SetOutPath "$INSTDIR"
   File "..\target\release\${APP_EXE}"
@@ -167,6 +136,7 @@ Section "Discover (required)" SEC_CORE
   WriteRegStr HKCU "${APP_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${APP_KEY}" "URLInfoAbout" "${APP_REPOSITORY}"
   WriteRegStr HKCU "${APP_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegStr HKCU "${APP_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKCU "${APP_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${APP_KEY}" "NoRepair" 1
 
@@ -187,6 +157,44 @@ Section "Start with Windows" SEC_STARTUP
   WriteRegStr HKCU "${RUN_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}"'
 SectionEnd
 
+; Apply unticked options on reinstall
+Section "-Apply choices"
+  ${IfNot} ${SectionIsSelected} ${SEC_STARTMENU}
+    Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+    RMDir "$SMPROGRAMS\${APP_NAME}"
+  ${EndIf}
+  ${IfNot} ${SectionIsSelected} ${SEC_DESKTOP}
+    Delete "$DESKTOP\${APP_NAME}.lnk"
+  ${EndIf}
+  ${IfNot} ${SectionIsSelected} ${SEC_STARTUP}
+    DeleteRegValue HKCU "${RUN_KEY}" "${APP_NAME}"
+  ${EndIf}
+SectionEnd
+
+; On upgrade, tick only what the user currently has
+Function .onInit
+  SetShellVarContext current
+  ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
+  ${If} $0 != ""
+    ${IfNot} ${FileExists} "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+      !insertmacro UnselectSection ${SEC_STARTMENU}
+    ${EndIf}
+    ${IfNot} ${FileExists} "$DESKTOP\${APP_NAME}.lnk"
+      !insertmacro UnselectSection ${SEC_DESKTOP}
+    ${EndIf}
+    ReadRegStr $0 HKCU "${RUN_KEY}" "${APP_NAME}"
+    ${If} $0 == ""
+      !insertmacro UnselectSection ${SEC_STARTUP}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+; Clear the components tree's default selection so no row stays highlighted
+Function ComponentsPageShow
+  ; TVM_SELECTITEM (0x110B) with TVGN_CARET (9) and a null item
+  SendMessage $mui.ComponentsPage.Components 0x110B 9 0
+FunctionEnd
+
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} "The launcher itself."
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_STARTMENU} "Add ${APP_NAME} to the Start Menu."
@@ -205,8 +213,20 @@ Function un.RemoveDataPageCreate
   ${EndIf}
   ${NSD_CreateCheckbox} 0 0 100% 12u "Also remove the index cache, launch history and logs"
   Pop $RemoveDataCheckbox
-  ${NSD_Check} $RemoveDataCheckbox
+  ; Destructive opt-in: data is kept unless the user ticks this box
+  ${NSD_CreateLabel} 0 16u 100% 22u "Leave this unchecked to keep your cache, history and logs on this PC."
+  Pop $0
+  SetCtlColors $0 "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
+  ${NSD_CreateLink} 0 42u 100% 12u "Star Discover on GitHub"
+  Pop $0
+  ${NSD_OnClick} $0 un.GitHubLinkClick
+  ${NSD_SetFocus} $RemoveDataCheckbox
   nsDialogs::Show
+FunctionEnd
+
+Function un.GitHubLinkClick
+  Pop $0
+  ExecShell "open" "${APP_REPOSITORY}"
 FunctionEnd
 
 Function un.RemoveDataPageLeave
@@ -215,6 +235,7 @@ FunctionEnd
 
 Section "Uninstall"
   SetShellVarContext current
+  Call un.CloseApp
 
   ; Only remove the startup entry when it points at this installation
   ReadRegStr $0 HKCU "${RUN_KEY}" "${APP_NAME}"
@@ -234,7 +255,8 @@ Section "Uninstall"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
-  ; The checkbox on the previous page decides; a silent uninstall keeps data
+  ; The checkbox on the previous page decides; silent uninstall and an
+  ; unchecked box keep data
   ${If} $RemoveData == 1
     RMDir /r "$LOCALAPPDATA\Discover"
   ${EndIf}
