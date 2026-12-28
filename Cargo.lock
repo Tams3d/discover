@@ -1411,6 +1411,7 @@ dependencies = [
  "async-channel",
  "crc32fast",
  "criterion",
+ "embed-resource",
  "global-hotkey",
  "globset",
  "gpui-kit",

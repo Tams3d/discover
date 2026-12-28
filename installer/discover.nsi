@@ -31,6 +31,7 @@ CRCCheck on
 !define APP_NAME "Discover"
 !define APP_PUBLISHER "TAMILSELVAN (Tams3d)"
 !define APP_EXE "discover.exe"
+!define APP_ICON "..\assets\discover.ico"
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Discover"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define APP_REPOSITORY "https://github.com/Tams3d/discover"
@@ -57,11 +58,13 @@ BrandingText "${APP_NAME} ${VERSION} | ${APP_PUBLISHER}"
 
 ; Wizard look
 
+!define MUI_ICON "${APP_ICON}"
+!define MUI_UNICON "${APP_ICON}"
 !define MUI_ABORTWARNING
 !define MUI_UNABORTWARNING
 !define MUI_HEADERIMAGE
-!define MUI_HEADERIMAGE_BITMAP "assets\header.bmp"
-!define MUI_WELCOMEFINISHPAGE_BITMAP "assets\welcome.bmp"
+!define MUI_HEADERIMAGE_BITMAP "..\assets\header.bmp"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "..\assets\welcome.bmp"
 
 !define MUI_WELCOMEPAGE_TITLE "Welcome to ${APP_NAME} ${VERSION}"
 !define MUI_WELCOMEPAGE_TEXT "A fast launcher for your apps and files.$\r$\n$\r$\nSetup installs ${APP_NAME} for your user only, so no administrator rights are needed.$\r$\n$\r$\n${APP_NAME} runs on your device with no network features or telemetry. Your cache, history and logs stay on this PC."
@@ -116,6 +119,20 @@ FunctionEnd
 !insertmacro DEFINE_CLOSE_APP "un."
 
 ; Install
+; Optional features run from most to least useful; the disabled core entry stays last
+
+Section "Start with Windows" SEC_STARTUP
+  WriteRegStr HKCU "${RUN_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}"'
+SectionEnd
+
+Section "Start Menu shortcut" SEC_STARTMENU
+  CreateDirectory "$SMPROGRAMS\${APP_NAME}"
+  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+SectionEnd
+
+Section "Desktop shortcut" SEC_DESKTOP
+  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+SectionEnd
 
 Section "Discover (required)" SEC_CORE
   SectionIn RO
@@ -144,19 +161,6 @@ Section "Discover (required)" SEC_CORE
   WriteRegDWORD HKCU "${APP_KEY}" "EstimatedSize" "$0"
 SectionEnd
 
-Section "Start Menu shortcut" SEC_STARTMENU
-  CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
-SectionEnd
-
-Section "Desktop shortcut" SEC_DESKTOP
-  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
-SectionEnd
-
-Section "Start with Windows" SEC_STARTUP
-  WriteRegStr HKCU "${RUN_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}"'
-SectionEnd
-
 ; Apply unticked options on reinstall
 Section "-Apply choices"
   ${IfNot} ${SectionIsSelected} ${SEC_STARTMENU}
@@ -174,13 +178,15 @@ SectionEnd
 ; On upgrade, tick only what the user currently has
 Function .onInit
   SetShellVarContext current
+  ; Desktop shortcut is opt-in on a fresh install
+  !insertmacro UnselectSection ${SEC_DESKTOP}
   ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
   ${If} $0 != ""
     ${IfNot} ${FileExists} "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
       !insertmacro UnselectSection ${SEC_STARTMENU}
     ${EndIf}
-    ${IfNot} ${FileExists} "$DESKTOP\${APP_NAME}.lnk"
-      !insertmacro UnselectSection ${SEC_DESKTOP}
+    ${If} ${FileExists} "$DESKTOP\${APP_NAME}.lnk"
+      !insertmacro SelectSection ${SEC_DESKTOP}
     ${EndIf}
     ReadRegStr $0 HKCU "${RUN_KEY}" "${APP_NAME}"
     ${If} $0 == ""
@@ -196,10 +202,10 @@ Function ComponentsPageShow
 FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} "The launcher itself."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_STARTUP} "Launch ${APP_NAME} when you sign in. You can change this later from the tray menu."
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_STARTMENU} "Add ${APP_NAME} to the Start Menu."
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} "Add a ${APP_NAME} shortcut to the desktop."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_STARTUP} "Launch ${APP_NAME} when you sign in. You can change this later from the tray menu."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} "The launcher itself."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ; Uninstall

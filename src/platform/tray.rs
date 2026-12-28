@@ -43,6 +43,8 @@ mod imp {
 
     const WM_TRAY: u32 = WM_APP + 1;
     const ICON_ID: u32 = 1;
+    // Resource ID of the icon embedded by build.rs
+    const APP_ICON: windows_sys::core::PCWSTR = 1 as _;
 
     /// Menu entries in display order. Development builds get extra tools
     fn menu_items() -> Vec<(&'static str, TrayCommand)> {
@@ -154,8 +156,16 @@ mod imp {
     }
 
     fn add_icon(hwnd: HWND) {
-        // SAFETY: loads the shared system icon; a null instance is documented
-        let icon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+        // SAFETY: a null request returns the handle of the running executable
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        // SAFETY: resource id 1 is the application icon embedded at build time
+        let icon = unsafe { LoadIconW(instance, APP_ICON) };
+        let icon = if icon.is_null() {
+            // SAFETY: loads the shared system icon; a null instance is documented
+            unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) }
+        } else {
+            icon
+        };
         let data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
