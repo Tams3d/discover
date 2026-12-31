@@ -100,6 +100,26 @@ fn invalid_rule_entries_fall_back_with_a_problem() {
 }
 
 #[test]
+fn invalid_globs_fall_back_with_a_problem() {
+    let path = temp_path("glob.json");
+    std::fs::write(&path, r#"{"index": {"exclude_globs": ["[unclosed"]}}"#).expect("write config");
+    let loaded = load_from(&path);
+    assert!(loaded.problem.is_some());
+    assert_eq!(loaded.config, Config::default());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn invalid_hotkeys_fall_back_with_a_problem() {
+    let path = temp_path("hotkey.json");
+    std::fs::write(&path, r#"{"hotkey": {"show": "Ctrl+NotAKey"}}"#).expect("write config");
+    let loaded = load_from(&path);
+    assert!(loaded.problem.is_some());
+    assert_eq!(loaded.config, Config::default());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn save_to_replaces_the_file_atomically() {
     let path = temp_path("replace.json");
     let _ = std::fs::remove_file(&path);

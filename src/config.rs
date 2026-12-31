@@ -1,6 +1,6 @@
 //! Typed user configuration
 //!
-//! Loaded from `%APPDATA%\discover\config.json`. Missing values fall back to
+//! Loaded from `%APPDATA%\Discover\config.json`. Missing values fall back to
 //! defaults and a missing file is created on first run. Parse errors are
 //! reported to the caller instead of panicking
 
@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
+use global_hotkey::hotkey::HotKey;
+use globset::GlobBuilder;
 use serde::{Deserialize, Serialize};
 
 use crate::rules::RulesConfig;
@@ -45,6 +47,9 @@ impl Config {
     fn validate(&self) -> Result<(), String> {
         if self.hotkey.show.len() > MAX_HOTKEY_LEN {
             return Err("hotkey.show is too long".to_owned());
+        }
+        if let Err(err) = self.hotkey.show.parse::<HotKey>() {
+            return Err(format!("hotkey.show is invalid: {err}"));
         }
         if self.search.debounce_ms > MAX_DEBOUNCE_MS {
             return Err(format!(
@@ -88,6 +93,11 @@ impl Config {
             if meta > MAX_GLOB_META {
                 return Err(format!(
                     "index.exclude_globs patterns may use at most {MAX_GLOB_META} wildcards"
+                ));
+            }
+            if let Err(err) = GlobBuilder::new(pattern).case_insensitive(true).build() {
+                return Err(format!(
+                    "index.exclude_globs entry \"{pattern}\" is invalid: {err}"
                 ));
             }
         }
