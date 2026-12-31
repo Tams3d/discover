@@ -38,8 +38,8 @@ reload are logged and ignored.
   thread and tray icon.
 - The launcher window starts hidden and is a tool window: the hotkey shows it,
   closing it only hides it, and it is left out of the taskbar and Alt+Tab.
-  Each show moves it to the monitor under the cursor, centred horizontally a
-  third of the way down.
+  Each show anchors the search bar on the monitor under the cursor, centred
+  horizontally a third of the way down; expanded results grow downwards.
 - The UI is event driven. Hotkey presses and index updates arrive on bounded
   channels; search runs as a debounced background task on its own rayon pool.
 - `index/` builds the snapshot. `roots.rs` finds volumes and priority

@@ -485,15 +485,18 @@ const FALLBACK_DISPLAY_SCALE: f32 = 1.0;
 /// Moves the launcher to the monitor under the cursor before showing it
 ///
 /// GPUI has no window-position API, so this uses the raw Win32 handle to keep
-/// the initial placement and every later show on the same monitor rules
+/// the initial placement and every later show on the same monitor rules. The
+/// search bar is the anchor: it is centred horizontally and placed one third
+/// down the available screen height, so results grow downwards without shifting
+/// it between shows
 #[cfg(target_os = "windows")]
 fn position_under_cursor(window: &Window, cx: &App) {
-    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        GetCursorPos, GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
     };
 
     let Some(hwnd) = window_hwnd(window) else {
@@ -517,6 +520,24 @@ fn position_under_cursor(window: &Window, cx: &App) {
         return;
     }
 
+    // The borderless GPUI window still has an invisible non-client frame, so
+    // convert the search bar anchor from client coordinates to outer bounds
+    let mut window_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: window_rect is a valid out pointer for the window bounds
+    if unsafe { GetWindowRect(hwnd, &mut window_rect) } == 0 {
+        return;
+    }
+    let mut client_origin = POINT { x: 0, y: 0 };
+    // SAFETY: client_origin is a valid point that receives the client origin
+    if unsafe { ClientToScreen(hwnd, &mut client_origin) } == 0 {
+        return;
+    }
+
     let display = cx
         .displays()
         .into_iter()
@@ -531,14 +552,31 @@ fn position_under_cursor(window: &Window, cx: &App) {
             }
         })
         .unwrap_or(FALLBACK_DISPLAY_SCALE);
-    let logical_size = window.bounds().size;
-    let width = logical_size.width.as_f32() * scale;
-    let height = logical_size.height.as_f32() * scale;
+    // Anchor placement to the search bar, not the expanded window, so result
+    // resizing only grows the window downwards without shifting its top edge
+    let anchor_width = WINDOW_WIDTH * scale;
     let work = info.rcWork;
     let work_width = (work.right - work.left) as f32;
     let work_height = (work.bottom - work.top) as f32;
-    let x = work.left + ((work_width - width) * LAUNCHER_HORIZONTAL_FRACTION).round() as i32;
-    let y = work.top + ((work_height - height) * LAUNCHER_VERTICAL_FRACTION).round() as i32;
+
+    // The measured border is in the current monitor's pixels; scale it to the
+    // target monitor so moving across mixed-DPI displays keeps the client anchor
+    let current_scale = window.scale_factor();
+    let offset_scale = if current_scale > 0.0 {
+        scale / current_scale
+    } else {
+        FALLBACK_DISPLAY_SCALE
+    };
+    let border_left = ((client_origin.x - window_rect.left) as f32 * offset_scale).round() as i32;
+    let border_top = ((client_origin.y - window_rect.top) as f32 * offset_scale).round() as i32;
+
+    // Center the search bar horizontally on its client area, not the outer frame
+    let content_x =
+        work.left + ((work_width - anchor_width) * LAUNCHER_HORIZONTAL_FRACTION).round() as i32;
+    // Position the search bar one third down the available screen height
+    let content_y = work.top + (work_height * LAUNCHER_VERTICAL_FRACTION).round() as i32;
+    let x = content_x - border_left;
+    let y = content_y - border_top;
 
     // SAFETY: hwnd is the live GPUI window and only its position changes
     unsafe {
@@ -554,8 +592,9 @@ fn position_under_cursor(window: &Window, cx: &App) {
     }
 }
 
-/// Initial bounds centred horizontally and 1/3 from the top of the monitor
-/// under the cursor, falling back to the primary display
+/// Initial bounds for the search bar, centred horizontally and one third down
+/// the available screen height on the monitor under the cursor, falling back to
+/// the primary display
 fn window_bounds(window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
     display_under_cursor(cx)
         .or_else(|| cx.primary_display())
@@ -567,8 +606,7 @@ fn window_bounds(window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
                 let origin = point(
                     visible.origin.x
                         + (visible.size.width - window_size.width) * LAUNCHER_HORIZONTAL_FRACTION,
-                    visible.origin.y
-                        + (visible.size.height - window_size.height) * LAUNCHER_VERTICAL_FRACTION,
+                    visible.origin.y + visible.size.height * LAUNCHER_VERTICAL_FRACTION,
                 );
 
                 Bounds::new(origin, window_size)
