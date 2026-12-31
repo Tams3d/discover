@@ -465,7 +465,6 @@ impl Render for Launcher {
             .child(
                 div()
                     .h(px(ROW_HEIGHT))
-                    .min_h(px(ROW_HEIGHT))
                     .w_full()
                     .flex()
                     .flex_none()
@@ -476,8 +475,7 @@ impl Render for Launcher {
                             .appearance(false)
                             .w_full()
                             .h_full()
-                            .px(px(0.))
-                            .py(px(0.))
+                            .p_0()
                             .text_size(px(20.))
                             .line_height(px(28.))
                             .text_color(theme.foreground),
@@ -492,7 +490,6 @@ impl Render for Launcher {
                     .px(px(20.))
                     .text_size(px(12.))
                     .text_color(theme.muted_foreground)
-                    .whitespace_nowrap()
                     .truncate()
                     .child(status)
             }))

@@ -69,7 +69,6 @@ pub fn render_results<V: 'static>(
                             div()
                                 .text_size(px(14.))
                                 .text_color(foreground)
-                                .whitespace_nowrap()
                                 .truncate()
                                 .child(entry.title.clone()),
                         )
@@ -77,7 +76,6 @@ pub fn render_results<V: 'static>(
                             div()
                                 .text_size(px(11.))
                                 .text_color(muted)
-                                .whitespace_nowrap()
                                 .truncate()
                                 .child(entry.subtitle.clone().unwrap_or_default()),
                         ),
