@@ -32,6 +32,20 @@ mod imp {
     /// Returns a guard for the first instance, or `None` after signalling the
     /// running instance to show itself
     pub fn acquire() -> Option<InstanceGuard> {
+        // Create the show event before the mutex, so a second launch can
+        // never signal an event the first launch has not created yet
+        let show_name = crate::platform::win::wide(crate::identity::SHOW_EVENT);
+        // SAFETY: the name is NUL-terminated UTF-16, attributes are null and
+        // the event starts unsignalled
+        let show =
+            OwnedHandle::new(unsafe { CreateEventW(std::ptr::null(), 0, 0, show_name.as_ptr()) });
+        if show.is_none() {
+            tracing::error!(
+                error = %std::io::Error::last_os_error(),
+                "failed to create the launcher show event"
+            );
+        }
+
         let mutex_name = crate::platform::win::wide(crate::identity::INSTANCE_MUTEX);
         // SAFETY: the name is NUL-terminated UTF-16, attributes are null and
         // the mutex starts unowned
@@ -45,24 +59,11 @@ mod imp {
             );
             return Some(InstanceGuard {
                 _mutex: None,
-                show: None,
+                show: show.map(Arc::new),
             });
         };
-        let already_running = last_error == ERROR_ALREADY_EXISTS;
 
-        let show_name = crate::platform::win::wide(crate::identity::SHOW_EVENT);
-        // SAFETY: the name is NUL-terminated UTF-16, attributes are null and
-        // the event starts unsignalled
-        let show =
-            OwnedHandle::new(unsafe { CreateEventW(std::ptr::null(), 0, 0, show_name.as_ptr()) });
-        if show.is_none() {
-            tracing::error!(
-                error = %std::io::Error::last_os_error(),
-                "failed to create the launcher show event"
-            );
-        }
-
-        if already_running {
+        if last_error == ERROR_ALREADY_EXISTS {
             if let Some(show) = &show {
                 // SAFETY: show is a valid event handle owned by this process
                 unsafe {

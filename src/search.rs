@@ -2,10 +2,10 @@
 //!
 //! The snapshot is scanned in parallel chunks on a dedicated thread pool. Each
 //! work item keeps its own bounded top-k, and the partial heaps are merged
-//! into the final result set. Ranking comes from [`crate::ranking`]: the match
-//! tier first, then item signals.
+//! into the final result set. Ranking comes from `ranking`: the match tier
+//! first, then item signals.
 
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -160,13 +160,13 @@ fn match_row(row: RowRef<'_>, tokens: &Tokens, scratch: &mut Vec<u8>) -> Option<
     let (tier, hit) = if tokens.sequence().len() == 1 {
         let token = tokens.anchor();
         let (tier, hit) = match_sequence(name, orig, token.as_bytes(), scratch)?;
-        if !tier.is_allowed(token.len()) {
+        if !tier.is_allowed(token.char_len()) {
             return None;
         }
         (tier, hit)
     } else {
-        match match_whole(name, orig, tokens.normalized().as_bytes(), scratch) {
-            Some((tier, hit)) if tier.is_allowed(tokens.text().len()) => (tier, hit),
+        match match_whole(name, orig, tokens.normalized(), scratch) {
+            Some((tier, hit)) if tier.is_allowed(tokens.text_chars()) => (tier, hit),
             _ => match_tokens(name, orig, tokens)?,
         }
     };
@@ -245,7 +245,7 @@ fn match_tokens(name: &[u8], orig: &[u8], tokens: &Tokens) -> Option<(Tier, usiz
     for token in tokens.sequence() {
         let hit = memmem::find(name, token.as_bytes())?;
         let tier = ranking::classify(name, orig, hit, token.len());
-        if !tier.is_allowed(token.len()) {
+        if !tier.is_allowed(token.char_len()) {
             return None;
         }
         worst = worst.max(tier);
@@ -351,68 +351,95 @@ fn is_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
     generation.load(Ordering::Relaxed) != expected
 }
 
+/// One lowercased query token with lengths precomputed for the scan
+#[derive(Clone, Debug)]
+struct Token {
+    text: String,
+    chars: usize,
+}
+
+impl Token {
+    fn new(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            chars: text.chars().count(),
+        }
+    }
+
+    #[cfg(test)]
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
+
+    fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    fn char_len(&self) -> usize {
+        self.chars
+    }
+}
+
 /// Query tokens in both typed order and longest-first order
 ///
 /// The longest token is the best available proxy for the rarest one, so it is
 /// used as the anchor that rejects most rows with a single `memmem` search.
 struct Tokens {
-    /// Trimmed, lowercased query as typed
-    text: String,
     /// Query with every separator collapsed to a space
-    normalized: String,
+    normalized: Vec<u8>,
+    /// Character count of the trimmed, lowercased query as typed
+    text_chars: usize,
     /// Tokens in typed order, without duplicates
-    sequence: Vec<String>,
+    sequence: Vec<Token>,
     /// Tokens sorted longest first
-    ordered: Vec<String>,
+    ordered: Vec<Token>,
 }
 
 impl Tokens {
     fn new(query: &str) -> Self {
         let text = query.trim().to_lowercase();
+        let text_chars = text.chars().count();
+        let mut seen = HashSet::new();
         let sequence = text
             .split_whitespace()
-            .map(str::to_owned)
+            .filter(|token| seen.insert(*token))
+            .map(Token::new)
             .collect::<Vec<_>>();
         let mut ordered = sequence.clone();
         ordered.sort_by_key(|token| std::cmp::Reverse(token.len()));
-        ordered.dedup();
 
-        let mut normalized_bytes = Vec::new();
-        normalize_into(&mut normalized_bytes, text.as_bytes());
-        // Separators are ASCII, so normalization never splits a UTF-8 sequence
-        let normalized =
-            String::from_utf8(normalized_bytes).expect("normalised query remains valid UTF-8");
-        let sequence = {
-            let mut sequence = sequence;
-            sequence.dedup();
-            sequence
-        };
+        let mut normalized = Vec::new();
+        normalize_into(&mut normalized, text.as_bytes());
 
         Self {
-            text,
             normalized,
+            text_chars,
             sequence,
             ordered,
         }
     }
 
-    fn text(&self) -> &str {
-        &self.text
+    fn normalized(&self) -> &[u8] {
+        &self.normalized
     }
 
-    fn normalized(&self) -> &str {
-        &self.normalized
+    fn text_chars(&self) -> usize {
+        self.text_chars
     }
 
     fn is_empty(&self) -> bool {
         self.ordered.is_empty()
     }
 
-    fn anchor(&self) -> &str {
+    fn anchor(&self) -> &Token {
         &self.ordered[0]
     }
 
-    fn sequence(&self) -> &[String] {
+    fn sequence(&self) -> &[Token] {
         &self.sequence
     }
 }

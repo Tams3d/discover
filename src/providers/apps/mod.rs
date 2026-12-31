@@ -75,12 +75,13 @@ impl Provider for AppProvider {
             return Vec::new();
         }
         let needle = q.text.to_lowercase();
-        let mut out = Vec::new();
+        let needle_chars = needle.chars().count();
+        let mut out = Vec::with_capacity(self.apps.len());
         for app in &self.apps {
             if cancel.is_cancelled() {
                 break;
             }
-            let Some(score) = score_app(app, &needle) else {
+            let Some(score) = score_app(app, &needle, needle_chars) else {
                 continue;
             };
             out.push(item(app, score));
@@ -90,16 +91,17 @@ impl Provider for AppProvider {
     }
 }
 
-fn score_app(app: &AppEntry, needle: &str) -> Option<f32> {
+fn score_app(app: &AppEntry, needle: &str, needle_chars: usize) -> Option<f32> {
     let name = app.name_lower.as_bytes();
     let orig = app.name.as_bytes();
+    let needle_bytes = needle.len();
     let (tier, hit) = match app.name_lower.find(needle) {
-        Some(hit) => (ranking::classify(name, orig, hit, needle.len()), hit),
+        Some(hit) => (ranking::classify(name, orig, hit, needle_bytes), hit),
         None if is_acronym(&app.name, needle) => (ranking::Tier::Acronym, 0),
         None if is_subsequence(&app.name_lower, needle) => (ranking::Tier::Fuzzy, 0),
         None => return None,
     };
-    if !tier.is_allowed(needle.len()) {
+    if !tier.is_allowed(needle_chars) {
         return None;
     }
     let features = Features {

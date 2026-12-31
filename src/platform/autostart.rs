@@ -9,21 +9,53 @@ use crate::error::AppError;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = crate::identity::APP_NAME;
 
+/// Upper bound accepted for the startup command value
+///
+/// Well above any real Run entry, while capping the buffer allocated for
+/// corrupted or tampered registry data
+#[cfg(target_os = "windows")]
+const MAX_AUTOSTART_VALUE_BYTES: u32 = 64 * 1024;
+
+/// NTFS verbatim path prefix used by some startup entries
+#[cfg(target_os = "windows")]
+const VERBATIM_PREFIX: &str = r"\\?\";
+
 /// True when Discover is registered to start with Windows
 pub fn is_enabled() -> bool {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
         use windows_sys::Win32::System::Registry::{
             HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW,
         };
 
         let subkey = crate::platform::win::wide(RUN_KEY);
         let value_name = crate::platform::win::wide(VALUE_NAME);
-        let mut buffer = [0u16; 512];
-        let mut size = (buffer.len() * std::mem::size_of::<u16>()) as u32;
-        // SAFETY: subkey and value_name are NUL-terminated UTF-16 strings;
-        // buffer is a writable output buffer whose byte size is passed in
+        let mut size: u32 = 0;
+        // SAFETY: subkey and value_name are NUL-terminated UTF-16 strings and
+        // a null data pointer asks for the required byte size
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value_name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if (status != ERROR_SUCCESS && status != ERROR_MORE_DATA)
+            || size == 0
+            || size > MAX_AUTOSTART_VALUE_BYTES
+        {
+            return false;
+        }
+        let units = (size as usize).div_ceil(std::mem::size_of::<u16>()).max(1);
+        let mut buffer = vec![0u16; units];
+        let mut size = (units * std::mem::size_of::<u16>()) as u32;
+        // SAFETY: buffer is a writable UTF-16 buffer whose byte capacity is
+        // passed in; it can hold the size reported by the first call
         let status = unsafe {
             RegGetValueW(
                 HKEY_CURRENT_USER,
@@ -35,10 +67,46 @@ pub fn is_enabled() -> bool {
                 &mut size,
             )
         };
-        status == ERROR_SUCCESS
+        if status != ERROR_SUCCESS {
+            return false;
+        }
+        let end = buffer
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(buffer.len());
+        let command = String::from_utf16_lossy(&buffer[..end]);
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        command_matches_exe(&command, &exe)
     }
     #[cfg(not(target_os = "windows"))]
     false
+}
+
+/// True when the registry command launches the given executable
+///
+/// Handles quoted and unquoted commands, slash direction and verbatim paths
+#[cfg(target_os = "windows")]
+fn command_matches_exe(command: &str, exe: &std::path::Path) -> bool {
+    let command = command.trim();
+    let target = if let Some(rest) = command.strip_prefix('"') {
+        match rest.find('"') {
+            Some(end) => &rest[..end],
+            None => return false,
+        }
+    } else {
+        command.split_whitespace().next().unwrap_or_default()
+    };
+    let target = target.replace('/', "\\");
+    let target = target.strip_prefix(VERBATIM_PREFIX).unwrap_or(&target);
+    let exe_text = exe.to_string_lossy();
+    let exe_path = exe_text
+        .as_ref()
+        .strip_prefix(VERBATIM_PREFIX)
+        .unwrap_or(exe_text.as_ref());
+    let exe_path = exe_path.replace('/', "\\");
+    target.eq_ignore_ascii_case(&exe_path)
 }
 
 /// Adds or removes the startup registration
@@ -134,4 +202,24 @@ fn register() -> Result<(), AppError> {
         return Err(AppError::Registry(format!("RegSetValueExW: {status}")));
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::command_matches_exe;
+    use std::path::Path;
+
+    #[test]
+    fn matches_only_the_current_executable() {
+        let exe = Path::new(r"C:\Apps\Discover.exe");
+
+        assert!(command_matches_exe(r#""C:\Apps\Discover.exe""#, exe));
+        assert!(command_matches_exe(
+            r#""c:\apps\discover.EXE" --background"#,
+            exe
+        ));
+        assert!(command_matches_exe(r"\\?\C:\Apps\Discover.exe", exe));
+        assert!(!command_matches_exe(r#""C:\Old\Discover.exe""#, exe));
+        assert!(!command_matches_exe("", exe));
+    }
 }

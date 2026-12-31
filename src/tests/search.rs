@@ -81,6 +81,27 @@ fn stale_generation_cancels_the_scan() {
     assert!(!search_snapshot(&index, "txt", 8, Some((&generation, 2))).is_empty());
 }
 
+#[test]
+fn short_non_ascii_queries_use_character_length() {
+    let index = snapshot(&[("a é", false)]);
+
+    // "é" is two bytes but one character, so only a prefix or exact hit is allowed
+    assert!(search_snapshot(&index, "é", 8, None).is_empty());
+}
+
+#[test]
+fn duplicate_tokens_are_removed_everywhere() {
+    let tokens = Tokens::new("foo bar foo");
+
+    let sequence = tokens
+        .sequence()
+        .iter()
+        .map(Token::as_str)
+        .collect::<Vec<_>>();
+    assert_eq!(sequence, ["foo", "bar"]);
+    assert_eq!(tokens.ordered.len(), 2);
+}
+
 /// Straightforward single-threaded implementation used as the oracle
 fn naive_reference(snapshot: &Snapshot, query: &str, limit: usize) -> Vec<ScoredRow> {
     let tokens = Tokens::new(query);
@@ -107,13 +128,13 @@ fn naive_match(row: &RowRef<'_>, tokens: &Tokens) -> Option<f32> {
     let (tier, hit) = if tokens.sequence().len() == 1 {
         let token = tokens.anchor();
         let (tier, hit) = naive_sequence(name, orig, token.as_bytes())?;
-        if !tier.is_allowed(token.len()) {
+        if !tier.is_allowed(token.char_len()) {
             return None;
         }
         (tier, hit)
     } else {
-        match naive_whole(name, orig, tokens.normalized().as_bytes()) {
-            Some((tier, hit)) if tier.is_allowed(tokens.text().len()) => (tier, hit),
+        match naive_whole(name, orig, tokens.normalized()) {
+            Some((tier, hit)) if tier.is_allowed(tokens.text_chars()) => (tier, hit),
             _ => naive_tokens(name, orig, tokens)?,
         }
     };
@@ -191,7 +212,7 @@ fn naive_tokens(name: &[u8], orig: &[u8], tokens: &Tokens) -> Option<(Tier, usiz
     for token in tokens.sequence() {
         let hit = text.find(token.as_str())?;
         let tier = ranking::classify(name, orig, hit, token.len());
-        if !tier.is_allowed(token.len()) {
+        if !tier.is_allowed(token.char_len()) {
             return None;
         }
         worst = worst.max(tier);
