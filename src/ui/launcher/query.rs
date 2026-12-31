@@ -29,10 +29,8 @@ impl Provider for FileProvider {
         .into_iter()
         .filter_map(|scored| {
             let row = self.snapshot.row(scored.id)?;
-            let path = self
-                .snapshot
-                .path(scored.id)
-                .unwrap_or_else(|| row.name().to_owned());
+            // A broken parent link cannot be opened safely; skip the row
+            let path = self.snapshot.path(scored.id)?;
             let mut item = file_item(&path, row.name(), row.flags().is_directory());
             item.score = scored.score;
             Some(item)
@@ -60,7 +58,7 @@ pub(super) fn compute_results(
     let providers: [&dyn Provider; 2] = [apps.as_ref(), &files];
     let parsed = Query::parse(query);
 
-    let cancel = CancelToken::default();
+    let cancel = CancelToken::new(Arc::clone(&current), generation);
     let mut items = Vec::new();
     for provider in providers {
         items.extend(provider.query(&parsed, &cancel));

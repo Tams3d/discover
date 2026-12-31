@@ -36,6 +36,10 @@ pub struct Launcher {
     search_task: Option<Task<()>>,
     /// Height animation; replacing it cancels the previous one
     resize_task: Option<Task<()>>,
+    /// App and launch-history load; replacing it cancels the previous one
+    sources_task: Option<Task<()>>,
+    /// Bumped when launch history is cleared, invalidating in-flight loads
+    frecency_epoch: Arc<AtomicU64>,
     /// Last height applied to the window, so redundant resizes are skipped
     last_window_height: f32,
     visible: bool,
@@ -112,20 +116,18 @@ impl Launcher {
         })
         .detach();
 
-        let apps = Arc::new(AppProvider::default());
-        let frecency = Arc::new(FrecencyStore::default());
-        Self::reload_sources(cx);
-
-        Self {
+        let mut launcher = Self {
             input,
             index,
-            apps,
-            frecency,
+            apps: Arc::new(AppProvider::default()),
+            frecency: Arc::new(FrecencyStore::default()),
             results: Vec::new(),
             selected: 0,
             status: None,
             search_task: None,
             resize_task: None,
+            sources_task: None,
+            frecency_epoch: Arc::new(AtomicU64::new(0)),
             last_window_height: ROW_HEIGHT,
             visible: false,
             scroll_handle: ScrollHandle::new(),
@@ -133,7 +135,9 @@ impl Launcher {
             window_handle: window.window_handle(),
             config,
             last_rules_hash,
-        }
+        };
+        launcher.reload_sources(cx);
+        launcher
     }
 
     /// Applies a reloaded configuration to the running launcher
@@ -188,8 +192,13 @@ impl Launcher {
     }
 
     /// Reloads the app list and launch history off the UI thread
-    fn reload_sources(cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    fn reload_sources(&mut self, cx: &mut Context<Self>) {
+        // Dropping the previous task cancels it, so an older load cannot
+        // overwrite a newer one
+        self.sources_task = None;
+        let frecency_epoch = Arc::clone(&self.frecency_epoch);
+        let loaded_epoch = frecency_epoch.load(Ordering::Relaxed);
+        self.sources_task = Some(cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_spawn(async move { (AppProvider::load(), FrecencyStore::load()) })
                 .await;
@@ -198,31 +207,34 @@ impl Launcher {
             };
             this.update(cx, |this, cx| {
                 this.apps = Arc::new(loaded.0);
-                this.frecency = Arc::new(loaded.1);
+                // A clear that raced the load wins over the old history
+                if frecency_epoch.load(Ordering::Relaxed) == loaded_epoch {
+                    this.frecency = Arc::new(loaded.1);
+                }
                 this.schedule_search(cx);
             });
-        })
-        .detach();
+        }));
     }
 
     /// Saves the index to the cache before quitting
     pub(crate) fn persist_index(&self) {
-        crate::index::persist(&self.index, self.config.load().settings_hash());
+        crate::index::persist(&self.index);
     }
 
     /// Rebuilds the index and refreshes the app list
-    pub(crate) fn request_rescan(&self, cx: &mut Context<Self>) {
+    pub(crate) fn request_rescan(&mut self, cx: &mut Context<Self>) {
         self.index.request_rescan();
-        Self::reload_sources(cx);
+        self.reload_sources(cx);
     }
 
     /// Drops the in-memory launch history after the store was deleted
     pub(crate) fn clear_frecency(&mut self, cx: &mut Context<Self>) {
+        self.frecency_epoch.fetch_add(1, Ordering::Relaxed);
         self.frecency = Arc::new(FrecencyStore::default());
         self.schedule_search(cx);
     }
 
-    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut App) {
+    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.select(index);
         let Some(item) = self.selected_item().cloned() else {
             return;
@@ -238,7 +250,9 @@ impl Launcher {
                 && !std::path::Path::new(path).exists()
             {
                 self.status = Some(format!("Not found: {display}"));
-                cx.refresh_windows();
+                let height = self.desired_height();
+                self.animate_height(height, cx);
+                cx.notify();
                 return;
             }
         }

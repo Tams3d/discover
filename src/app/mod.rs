@@ -109,18 +109,20 @@ pub fn run() {
             if let Some(hotkey) = parsed_hotkey {
                 watcher_hotkeys.send(hotkey);
             }
+            // Blocking is fine on the watcher thread; a dropped reload would
+            // leave the running launcher on stale settings
             if watcher_signals
-                .try_send(LauncherSignal::ConfigChanged)
+                .send_blocking(LauncherSignal::ConfigChanged)
                 .is_err()
             {
-                tracing::debug!("launcher is not accepting config updates");
+                tracing::debug!("launcher closed the config signal channel");
             }
         });
     }
 
     let show_signals = signals.clone();
     instance.spawn_show_waiter(move || {
-        let _ = show_signals.try_send(LauncherSignal::Show);
+        let _ = show_signals.send_blocking(LauncherSignal::Show);
     });
 
     // The tray speaks its own command type; bridge it into the signal channel
@@ -353,7 +355,7 @@ fn clear_old_logs() {
     tracing::info!(removed, "cleared old log files");
 }
 
-/// Application data directory (`%LOCALAPPDATA%\discover`)
+/// Application data directory (`%LOCALAPPDATA%\Discover`)
 fn data_directory() -> std::path::PathBuf {
     crate::identity::local_data_dir().unwrap_or_else(std::env::temp_dir)
 }
@@ -374,6 +376,10 @@ fn set_launcher_visible(
     }
 
     if let Err(err) = window_handle.update(cx, |_, window, cx| {
+        if visible {
+            #[cfg(target_os = "windows")]
+            position_under_cursor(window, cx);
+        }
         #[cfg(target_os = "windows")]
         set_window_visibility(window, visible);
 
@@ -469,8 +475,87 @@ fn set_window_visibility(window: &Window, visible: bool) {
     }
 }
 
-/// Places the launcher centred horizontally and 1/3 from the top of the
-/// monitor under the cursor, falling back to the primary display
+/// Fraction of spare width used to centre the launcher horizontally
+const LAUNCHER_HORIZONTAL_FRACTION: f32 = 0.5;
+/// Fraction of spare height used to place the launcher from the top
+const LAUNCHER_VERTICAL_FRACTION: f32 = 1.0 / 3.0;
+/// Scale used when GPUI has no display matching the cursor monitor
+const FALLBACK_DISPLAY_SCALE: f32 = 1.0;
+
+/// Moves the launcher to the monitor under the cursor before showing it
+///
+/// GPUI has no window-position API, so this uses the raw Win32 handle to keep
+/// the initial placement and every later show on the same monitor rules
+#[cfg(target_os = "windows")]
+fn position_under_cursor(window: &Window, cx: &App) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    let Some(hwnd) = window_hwnd(window) else {
+        return;
+    };
+    let mut cursor = POINT { x: 0, y: 0 };
+    // SAFETY: cursor is a valid out pointer for the cursor position
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        return;
+    }
+    // SAFETY: pure lookup of the monitor containing the point
+    let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_null() {
+        return;
+    }
+    // SAFETY: MONITORINFO is a plain C struct that accepts zeroed memory
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    // SAFETY: info is a valid MONITORINFO buffer with cbSize initialised
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return;
+    }
+
+    let display = cx
+        .displays()
+        .into_iter()
+        .find(|display| display.id() == gpui_kit::DisplayId::new(monitor as usize as u64));
+    let scale = display
+        .map(|display| {
+            let logical_width = display.bounds().size.width.as_f32();
+            if logical_width > 0.0 {
+                (info.rcMonitor.right - info.rcMonitor.left) as f32 / logical_width
+            } else {
+                FALLBACK_DISPLAY_SCALE
+            }
+        })
+        .unwrap_or(FALLBACK_DISPLAY_SCALE);
+    let logical_size = window.bounds().size;
+    let width = logical_size.width.as_f32() * scale;
+    let height = logical_size.height.as_f32() * scale;
+    let work = info.rcWork;
+    let work_width = (work.right - work.left) as f32;
+    let work_height = (work.bottom - work.top) as f32;
+    let x = work.left + ((work_width - width) * LAUNCHER_HORIZONTAL_FRACTION).round() as i32;
+    let y = work.top + ((work_height - height) * LAUNCHER_VERTICAL_FRACTION).round() as i32;
+
+    // SAFETY: hwnd is the live GPUI window and only its position changes
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Initial bounds centred horizontally and 1/3 from the top of the monitor
+/// under the cursor, falling back to the primary display
 fn window_bounds(window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
     display_under_cursor(cx)
         .or_else(|| cx.primary_display())
@@ -480,8 +565,10 @@ fn window_bounds(window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
             |display| {
                 let visible = display.visible_bounds();
                 let origin = point(
-                    visible.origin.x + (visible.size.width - window_size.width) * 0.5,
-                    visible.origin.y + (visible.size.height - window_size.height) / 3.0,
+                    visible.origin.x
+                        + (visible.size.width - window_size.width) * LAUNCHER_HORIZONTAL_FRACTION,
+                    visible.origin.y
+                        + (visible.size.height - window_size.height) * LAUNCHER_VERTICAL_FRACTION,
                 );
 
                 Bounds::new(origin, window_size)

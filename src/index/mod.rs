@@ -847,6 +847,8 @@ pub struct Index {
     ids: RowIds,
     generation: AtomicU64,
     epoch: AtomicU64,
+    /// Exclusion rules hash paired with the published snapshot
+    rules_hash: AtomicU64,
     indexing: AtomicBool,
     writer: Mutex<()>,
     subscribers: Mutex<Vec<async_channel::Sender<()>>>,
@@ -878,6 +880,7 @@ impl Index {
             ids: RowIds::new(),
             generation: AtomicU64::new(0),
             epoch: AtomicU64::new(1),
+            rules_hash: AtomicU64::new(0),
             indexing: AtomicBool::new(true),
             writer: Mutex::new(()),
             subscribers: Mutex::new(Vec::new()),
@@ -964,6 +967,21 @@ impl Index {
     /// Loads the current snapshot
     pub fn load_full(&self) -> Arc<Snapshot> {
         self.current.load_full()
+    }
+
+    /// Loads the current snapshot with the exclusion rules hash it was built with
+    pub(crate) fn snapshot_and_rules_hash(&self) -> (Arc<Snapshot>, u64) {
+        let _guard = lock(&self.writer);
+        (
+            self.current.load_full(),
+            self.rules_hash.load(Ordering::Acquire),
+        )
+    }
+
+    /// Records the exclusion rules hash for a snapshot that is still being built
+    pub(crate) fn set_rules_hash(&self, hash: u64) {
+        let _guard = lock(&self.writer);
+        self.rules_hash.store(hash, Ordering::Release);
     }
 
     /// Loads a snapshot and its generation atomically with respect to writers
@@ -1060,6 +1078,13 @@ impl Index {
     /// Replaces the whole snapshot and bumps the generation
     pub fn replace(&self, snapshot: Snapshot) {
         let _guard = lock(&self.writer);
+        self.commit_locked(snapshot);
+    }
+
+    /// Replaces the snapshot and records the rules hash it was built with
+    pub(crate) fn replace_with_rules_hash(&self, snapshot: Snapshot, hash: u64) {
+        let _guard = lock(&self.writer);
+        self.rules_hash.store(hash, Ordering::Release);
         self.commit_locked(snapshot);
     }
 

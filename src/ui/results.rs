@@ -1,7 +1,7 @@
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle, Window, div, px,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle, Window, div, px,
 };
 
 use crate::providers::Item;
@@ -15,7 +15,7 @@ pub fn render_results<V: 'static>(
     scroll_handle: &ScrollHandle,
     cx: &Context<V>,
     on_hover: impl Fn(&mut V, usize) + Clone + 'static,
-    on_activate: impl Fn(&mut V, usize, &mut Window, &mut App) + Clone + 'static,
+    on_activate: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
     let selection = cx.theme().selection;
     let foreground = cx.theme().foreground;

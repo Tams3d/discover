@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{self, Config};
 use crate::index::cache::{self, JournalState, VolumeJournal};
-use crate::rules::Rules;
+use crate::rules::{Rules, RulesConfig};
 
 #[cfg(windows)]
 use super::DeltaApply;
@@ -25,21 +25,22 @@ fn rules_for(config: &Config) -> Rules {
     match Rules::new(config.index.clone()) {
         Ok(rules) => rules,
         Err(err) => {
-            tracing::error!(%err, "invalid exclusion rules; indexing without exclusions");
-            Rules::empty()
+            tracing::error!(%err, "invalid exclusion rules; using the default exclusions");
+            Rules::new(RulesConfig::default()).unwrap_or_else(|_| Rules::empty())
         }
     }
 }
 
 fn run_indexer(index: Arc<Index>, config: config::Shared) {
-    let rules = rules_for(&config.load_full());
-    let rules_hash = config.load().settings_hash();
+    let initial_config = config.load_full();
+    let rules = rules_for(&initial_config);
+    let rules_hash = initial_config.settings_hash();
     let cached_journals = match cache::load(rules_hash) {
         Ok(Some((snapshot, journals))) => {
             if let Some(max) = snapshot.max_key() {
                 index.ids().ensure_after(max);
             }
-            index.replace(snapshot);
+            index.replace_with_rules_hash(snapshot, rules_hash);
             journals
         }
         Ok(None) => Vec::new(),
@@ -55,19 +56,31 @@ fn run_indexer(index: Arc<Index>, config: config::Shared) {
 
     // Without a cache the scan streams into the live index so results appear
     // early; a current cache skips the scan entirely
+    let mut cache_matches_snapshot = true;
     if index.load_full().is_empty() {
+        index.set_rules_hash(rules_hash);
         scan(&index, &rules);
     } else if journal_is_current(&cached_journals) {
         tracing::info!("index cache is current; skipping the initial rescan");
     } else {
-        rebuild(&index, &rules);
+        match rebuild_snapshot(&rules) {
+            Some(fresh) => publish_rebuilt(&index, fresh, rules_hash),
+            None => {
+                tracing::warn!(
+                    "rebuild produced an empty snapshot; keeping the cached index and skipping the cache save"
+                );
+                cache_matches_snapshot = false;
+            }
+        }
     }
 
-    if let Err(err) = cache::save(&index.load_full(), rules_hash, &journals_before_scan) {
+    if cache_matches_snapshot
+        && let Err(err) = cache::save(&index.load_full(), rules_hash, &journals_before_scan)
+    {
         tracing::warn!(%err, "failed to save the index cache");
     }
     index.set_indexing(false);
-    spawn_cache_writer(Arc::clone(&index), Arc::clone(&config));
+    spawn_cache_writer(Arc::clone(&index));
 
     // Watchers replay from the watermark recorded before the scan, so changes
     // made while the scan ran are not lost
@@ -95,31 +108,46 @@ fn run_indexer(index: Arc<Index>, config: config::Shared) {
         }
 
         index.set_indexing(true);
-        let rules = rules_for(&config.load_full());
+        let current_config = config.load_full();
+        let rules_hash = current_config.settings_hash();
+        let rules = rules_for(&current_config);
         // Same as above: the position is taken before the rebuild, and the
         // delta watchers replay from it after the snapshot is swapped in
         let journals = journal_states();
-        {
-            let mut marks = lock(&watermarks);
-            for journal in &journals {
-                marks.insert(journal.letter, journal.state);
+        let rebuilt = match rebuild_snapshot(&rules) {
+            Some(fresh) => {
+                {
+                    let mut marks = lock(&watermarks);
+                    for journal in &journals {
+                        marks.insert(journal.letter, journal.state);
+                    }
+                }
+                publish_rebuilt(&index, fresh, rules_hash);
+                true
             }
-        }
-        rebuild(&index, &rules);
+            None => {
+                tracing::warn!("rebuild produced an empty snapshot; keeping the current index");
+                false
+            }
+        };
         index.set_indexing(false);
         last_scan = Some(std::time::Instant::now());
-        if let Err(err) = cache::save(&index.load_full(), config.load().settings_hash(), &journals)
-        {
+        if rebuilt && let Err(err) = cache::save(&index.load_full(), rules_hash, &journals) {
             tracing::warn!(%err, "failed to save the index cache");
         }
     }
 }
 
 /// Saves the current index to the cache file
-pub fn persist(index: &Index, rules_hash: u64) {
+pub fn persist(index: &Index) {
+    if index.is_indexing() {
+        tracing::info!("indexing in progress; skipping the cache save on exit");
+        return;
+    }
     // Sample the journal before the snapshot, never after
     let journals = journal_states();
-    match cache::save(&index.load_full(), rules_hash, &journals) {
+    let (snapshot, rules_hash) = index.snapshot_and_rules_hash();
+    match cache::save(&snapshot, rules_hash, &journals) {
         Ok(()) => tracing::info!("index cache saved"),
         Err(err) => tracing::warn!(%err, "failed to save the index cache"),
     }
@@ -257,8 +285,9 @@ fn spawn_delta_watcher(
             }
         };
         let priority_prefixes = roots::priority_prefixes();
-        let mut rules_hash = config.load().settings_hash();
-        let mut rules = rules_for(&config.load_full());
+        let initial_config = config.load_full();
+        let mut rules_hash = initial_config.settings_hash();
+        let mut rules = rules_for(&initial_config);
         let mut state = start;
         let (snapshot, mut generation) = index.snapshot_and_generation();
         let mut sources = SourceMap::build(&snapshot);
@@ -294,7 +323,7 @@ fn spawn_delta_watcher(
                     let mut needs_rescan = false;
                     let outcome =
                         index.apply_delta_for_generation(generation, |snapshot, epoch| {
-                            let current = config.load();
+                            let current = config.load_full();
                             let hash = current.settings_hash();
                             if hash != rules_hash {
                                 rules = rules_for(&current);
@@ -380,23 +409,25 @@ fn scan(index: &Arc<Index>, rules: &Rules) {
     }
 }
 
-/// Scans into a side index and swaps it in when complete
-fn rebuild(index: &Arc<Index>, rules: &Rules) {
+/// Scans into a side index and returns the finished snapshot when non-empty
+fn rebuild_snapshot(rules: &Rules) -> Option<Snapshot> {
     let target = Arc::new(Index::new());
     scan(&target, rules);
 
     let fresh = Snapshot::clone(&target.load_full());
-    if fresh.is_empty() {
-        return;
-    }
+    (!fresh.is_empty()).then_some(fresh)
+}
+
+/// Publishes a rebuilt snapshot together with the rules it was built with
+fn publish_rebuilt(index: &Arc<Index>, fresh: Snapshot, rules_hash: u64) {
     if let Some(max) = fresh.max_key() {
         index.ids().ensure_after(max);
     }
-    index.replace(fresh);
+    index.replace_with_rules_hash(fresh, rules_hash);
 }
 
 /// Persists the index every ten minutes when it changed
-fn spawn_cache_writer(index: Arc<Index>, config: config::Shared) {
+fn spawn_cache_writer(index: Arc<Index>) {
     std::thread::spawn(move || {
         let mut saved = index.generation();
         loop {
@@ -407,8 +438,8 @@ fn spawn_cache_writer(index: Arc<Index>, config: config::Shared) {
             }
             // Sample the journal before the snapshot, never after
             let journals = journal_states();
-            let snapshot = index.load_full();
-            match cache::save(&snapshot, config.load().settings_hash(), &journals) {
+            let (snapshot, rules_hash) = index.snapshot_and_rules_hash();
+            match cache::save(&snapshot, rules_hash, &journals) {
                 Ok(()) => saved = generation,
                 Err(err) => tracing::warn!(%err, "failed to save the index cache"),
             }

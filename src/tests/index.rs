@@ -331,6 +331,25 @@ fn rescan_requests_are_coalesced_and_manual_wins() {
 }
 
 #[test]
+fn snapshot_and_rules_hash_are_published_together() {
+    let index = Index::new();
+    assert_eq!(index.snapshot_and_rules_hash().1, 0);
+
+    index.set_rules_hash(7);
+    assert_eq!(index.snapshot_and_rules_hash().1, 7);
+
+    let mut builder = SegmentBuilder::new();
+    builder.push(1, 0, RowFlags::default(), "a", "a");
+    let mut snapshot = Snapshot::default();
+    snapshot.push(Arc::new(builder.finish()));
+    index.replace_with_rules_hash(snapshot, 11);
+
+    let (snapshot, hash) = index.snapshot_and_rules_hash();
+    assert_eq!(hash, 11);
+    assert_eq!(snapshot.row(1).expect("row").name(), "a");
+}
+
+#[test]
 fn stale_generation_delta_and_compaction_are_rejected() {
     let index = Index::new();
     let mut builder = SegmentBuilder::new();

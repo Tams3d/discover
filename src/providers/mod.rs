@@ -4,7 +4,7 @@ pub mod frecency;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ranking::Kind;
 
@@ -53,12 +53,25 @@ pub struct Item {
     pub actions: Vec<Action>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+/// Cancellation token tied to the active search generation
+#[derive(Clone, Debug)]
+pub struct CancelToken {
+    generation: Arc<AtomicU64>,
+    expected: u64,
+}
 
 impl CancelToken {
+    /// Creates a token for a query started at generation `expected`
+    pub fn new(generation: Arc<AtomicU64>, expected: u64) -> Self {
+        Self {
+            generation,
+            expected,
+        }
+    }
+
+    /// Returns true once a newer search has superseded this one
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.generation.load(Ordering::Relaxed) != self.expected
     }
 }
 
