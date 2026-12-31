@@ -1,6 +1,6 @@
 //! Tracing setup and the panic hook
 //!
-//! Logs are plain text in daily files under `%LOCALAPPDATA%\discover\logs`
+//! Logs are plain text in daily files under `%LOCALAPPDATA%\Discover\logs`
 //! The level comes from `RUST_LOG` (default `info`), old files are rotated
 //! out, and panics are also written synchronously so they survive an abort
 
