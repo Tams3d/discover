@@ -13,6 +13,7 @@
 Unicode true
 ManifestDPIAware true
 CRCCheck on
+SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
@@ -39,25 +40,16 @@ CRCCheck on
 Var RemoveData
 Var RemoveDataCheckbox
 
-VIProductVersion "${BASEVERSION}.0"
-VIAddVersionKey "ProductName" "${APP_NAME}"
-VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
-VIAddVersionKey "FileDescription" "${APP_NAME} installer"
-VIAddVersionKey "FileVersion" "${VERSION}"
-VIAddVersionKey "LegalCopyright" "Apache-2.0"
-
 Name "${APP_NAME}"
 OutFile "..\dist\Discover-${VERSION}-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Discover"
 InstallDirRegKey HKCU "${APP_KEY}" "InstallLocation"
 RequestExecutionLevel user
-SetCompressor /SOLID lzma
 ShowInstDetails show
 ShowUninstDetails show
 BrandingText "${APP_NAME} ${VERSION} | ${APP_PUBLISHER}"
 
 ; Wizard look
-
 !define MUI_ICON "${APP_ICON}"
 !define MUI_UNICON "${APP_ICON}"
 !define MUI_ABORTWARNING
@@ -67,7 +59,7 @@ BrandingText "${APP_NAME} ${VERSION} | ${APP_PUBLISHER}"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "..\assets\welcome.bmp"
 
 !define MUI_WELCOMEPAGE_TITLE "Welcome to ${APP_NAME} ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "A fast launcher for your apps and files.$\r$\n$\r$\nSetup installs ${APP_NAME} for your user only, so no administrator rights are needed.$\r$\n$\r$\n${APP_NAME} runs on your device with no network features or telemetry. Your cache, history and logs stay on this PC."
+!define MUI_WELCOMEPAGE_TEXT "A fast launcher for your apps and files.$\r$\n$\r$\nSetup installs ${APP_NAME} for your user only, so no administrator rights are needed.$\r$\n$\r$\n${APP_NAME} runs on your device with no network features or telemetry."
 
 !define MUI_FINISHPAGE_TITLE "${APP_NAME} is ready"
 !define MUI_FINISHPAGE_TEXT "${APP_NAME} runs in the background once started. Press Ctrl+Space to show it."
@@ -79,6 +71,8 @@ BrandingText "${APP_NAME} ${VERSION} | ${APP_PUBLISHER}"
 
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_LICENSEPAGE_CHECKBOX
+!define MUI_LICENSEPAGE_CHECKBOX_TEXT "I accept the license terms"
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW LicensePageShow
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE"
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW ComponentsPageShow
 !insertmacro MUI_PAGE_COMPONENTS
@@ -91,6 +85,16 @@ UninstPage custom un.RemoveDataPageCreate un.RemoveDataPageLeave
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+
+; Version resource (must follow MUI_LANGUAGE)
+VIProductVersion "${BASEVERSION}.0"
+VIFileVersion "${BASEVERSION}.0"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_NAME}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "${APP_PUBLISHER}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "${APP_NAME} installer"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Apache-2.0"
 
 ; Close a running copy so its exe can be replaced or deleted
 !macro DEFINE_CLOSE_APP un
@@ -136,7 +140,6 @@ SectionEnd
 
 Section "Discover (required)" SEC_CORE
   SectionIn RO
-  SetShellVarContext current
   Call CloseApp
 
   SetOutPath "$INSTDIR"
@@ -158,6 +161,7 @@ Section "Discover (required)" SEC_CORE
   WriteRegDWORD HKCU "${APP_KEY}" "NoRepair" 1
 
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKCU "${APP_KEY}" "EstimatedSize" "$0"
 SectionEnd
 
@@ -195,6 +199,14 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
+; Move focus to the checkbox so the license box shows no blinking cursor
+Function LicensePageShow
+  FindWindow $0 "#32770" "" $HWNDPARENT
+  GetDlgItem $1 $0 1034
+  ; WM_NEXTDLGCTL (0x28) sets dialog focus
+  SendMessage $HWNDPARENT 0x28 $1 1
+FunctionEnd
+
 ; Clear the components tree's default selection so no row stays highlighted
 Function ComponentsPageShow
   ; TVM_SELECTITEM (0x110B) with TVGN_CARET (9) and a null item
@@ -202,13 +214,18 @@ Function ComponentsPageShow
 FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_STARTUP} "Launch ${APP_NAME} when you sign in. You can change this later from the tray menu."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_STARTMENU} "Add ${APP_NAME} to the Start Menu."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} "Add a ${APP_NAME} shortcut to the desktop."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} "The launcher itself."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_STARTUP} "Runs at sign in. You can change this later from the tray menu."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_STARTMENU} "Lets you find the app from Start."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} "Opens the app with a double click."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} "The app and its uninstaller."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ; Uninstall
+
+Function un.onInit
+  SetShellVarContext current
+  StrCpy $RemoveData 0
+FunctionEnd
 
 Function un.RemoveDataPageCreate
   !insertmacro MUI_HEADER_TEXT "Almost done" "Choose what to remove"
@@ -220,19 +237,8 @@ Function un.RemoveDataPageCreate
   ${NSD_CreateCheckbox} 0 0 100% 12u "Also remove the index cache, launch history and logs"
   Pop $RemoveDataCheckbox
   ; Destructive opt-in: data is kept unless the user ticks this box
-  ${NSD_CreateLabel} 0 16u 100% 22u "Leave this unchecked to keep your cache, history and logs on this PC."
-  Pop $0
-  SetCtlColors $0 "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
-  ${NSD_CreateLink} 0 42u 100% 12u "Star Discover on GitHub"
-  Pop $0
-  ${NSD_OnClick} $0 un.GitHubLinkClick
   ${NSD_SetFocus} $RemoveDataCheckbox
   nsDialogs::Show
-FunctionEnd
-
-Function un.GitHubLinkClick
-  Pop $0
-  ExecShell "open" "${APP_REPOSITORY}"
 FunctionEnd
 
 Function un.RemoveDataPageLeave
@@ -240,16 +246,13 @@ Function un.RemoveDataPageLeave
 FunctionEnd
 
 Section "Uninstall"
-  SetShellVarContext current
   Call un.CloseApp
 
   ; Only remove the startup entry when it points at this installation
   ReadRegStr $0 HKCU "${RUN_KEY}" "${APP_NAME}"
-  StrCmp $0 '"$INSTDIR\${APP_EXE}"' 0 keep_run
-  DeleteRegValue HKCU "${RUN_KEY}" "${APP_NAME}"
-  keep_run:
-
-  DeleteRegKey HKCU "${APP_KEY}"
+  ${If} $0 == '"$INSTDIR\${APP_EXE}"'
+    DeleteRegValue HKCU "${RUN_KEY}" "${APP_NAME}"
+  ${EndIf}
 
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
@@ -266,4 +269,6 @@ Section "Uninstall"
   ${If} $RemoveData == 1
     RMDir /r "$LOCALAPPDATA\Discover"
   ${EndIf}
+
+  DeleteRegKey HKCU "${APP_KEY}"
 SectionEnd

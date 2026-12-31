@@ -12,6 +12,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Run from the repo root, wherever the script is called from
+Set-Location (Split-Path $PSScriptRoot -Parent)
+New-Item -ItemType Directory -Force -Path dist | Out-Null
+
 # Releases are versioned from git tags (v0.1.0); without a tag, use the
 # package version from Cargo.toml
 if (-not $Version) {
