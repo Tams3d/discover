@@ -36,7 +36,7 @@ All notable changes to Discover are documented here. The format follows
 - Configuration reloads are no longer dropped when the launcher signal channel is busy
 - Invalid hotkey or glob patterns in `config.json` fall back to defaults with a problem message
 - Index cache saves always match the rules hash of the snapshot; empty rebuilds keep the current index
-- Launcher anchors the search bar on the monitor under the cursor on every show, so expanding results grow downwards without shifting the top edge
+- Launcher anchors the search bar centre on the monitor under the cursor on every show, so expanding results grow downwards without shifting the bar
 - Missing-path status messages expand the launcher instead of being clipped
 - In-flight app and launch-history loads can no longer overwrite newer reloads or a frecency clear
 - File results with broken paths are skipped and superseded app scans stop early

@@ -486,9 +486,9 @@ const FALLBACK_DISPLAY_SCALE: f32 = 1.0;
 ///
 /// GPUI has no window-position API, so this uses the raw Win32 handle to keep
 /// the initial placement and every later show on the same monitor rules. The
-/// search bar is the anchor: it is centred horizontally and placed one third
-/// down the available screen height, so results grow downwards without shifting
-/// it between shows
+/// search bar is the anchor: it is centred horizontally and its centre sits one
+/// third down the available screen height, so results grow downwards without
+/// shifting it between shows
 #[cfg(target_os = "windows")]
 fn position_under_cursor(window: &Window, cx: &App) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
@@ -573,8 +573,11 @@ fn position_under_cursor(window: &Window, cx: &App) {
     // Center the search bar horizontally on its client area, not the outer frame
     let content_x =
         work.left + ((work_width - anchor_width) * LAUNCHER_HORIZONTAL_FRACTION).round() as i32;
-    // Position the search bar one third down the available screen height
-    let content_y = work.top + (work_height * LAUNCHER_VERTICAL_FRACTION).round() as i32;
+    // Centre the search bar itself one third down the available screen height
+    let anchor_height = ROW_HEIGHT * scale;
+    let content_y = (work.top as f32 + work_height * LAUNCHER_VERTICAL_FRACTION
+        - anchor_height * 0.5)
+        .round() as i32;
     let x = content_x - border_left;
     let y = content_y - border_top;
 
@@ -592,9 +595,9 @@ fn position_under_cursor(window: &Window, cx: &App) {
     }
 }
 
-/// Initial bounds for the search bar, centred horizontally and one third down
-/// the available screen height on the monitor under the cursor, falling back to
-/// the primary display
+/// Initial bounds for the search bar, centred horizontally with its centre one
+/// third down the available screen height on the monitor under the cursor,
+/// falling back to the primary display
 fn window_bounds(window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
     display_under_cursor(cx)
         .or_else(|| cx.primary_display())
@@ -606,7 +609,8 @@ fn window_bounds(window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
                 let origin = point(
                     visible.origin.x
                         + (visible.size.width - window_size.width) * LAUNCHER_HORIZONTAL_FRACTION,
-                    visible.origin.y + visible.size.height * LAUNCHER_VERTICAL_FRACTION,
+                    visible.origin.y + visible.size.height * LAUNCHER_VERTICAL_FRACTION
+                        - window_size.height * 0.5,
                 );
 
                 Bounds::new(origin, window_size)
