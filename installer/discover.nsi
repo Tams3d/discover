@@ -41,6 +41,7 @@ Var RemoveData
 Var RemoveDataCheckbox
 
 Name "${APP_NAME}"
+!system 'if not exist "..\dist" mkdir "..\dist"'
 OutFile "..\dist\Discover-${VERSION}-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Discover"
 InstallDirRegKey HKCU "${APP_KEY}" "InstallLocation"
